@@ -2,7 +2,7 @@
 
 A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 
-**Development status: v0.1 MVP, not yet released.** Do not run installer URLs until a stable release is published.
+**v0.1.0 (MVP).** Check the [releases page](https://github.com/qichendev/proxyctl/releases) for a published stable release before installing.
 
 [中文说明](README_zh-CN.md) · [Architecture and roadmap](docs/architecture.md)
 
@@ -13,7 +13,7 @@ A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 - Mixed HTTP/SOCKS inbound bound to **127.0.0.1:7890**. No TUN, firewall modifications, system proxy or background management daemon.
 - sing-box is downloaded separately from its upstream release, not embedded. The tested version is pinned in the package.
 
-## Install (after release)
+## Install
 
 Review the script before running it as root:
 
@@ -97,7 +97,7 @@ sudo proxyctl uninstall
 sudo proxyctl uninstall --purge
 ```
 
-The independent recovery scripts are usable even if the CLI binary cannot run (after release):
+The independent recovery scripts are usable even if the CLI binary cannot run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash -s -- --update
@@ -117,7 +117,7 @@ make build
 make package VERSION=v0.1.0
 ```
 
-CI builds both CPU targets, runs unit tests and the disposable Ubuntu systemd integration test. Releases are built from stable tags. No Go framework dependencies. No release should be tagged until CI succeeds and install/update/uninstall are exercised against actual release artifacts.
+CI builds both CPU targets, runs unit tests and disposable Ubuntu 22.04/24.04 systemd integration tests. The release-lifecycle workflow uses two temporary prereleases, validates actual curl downloads, updates, rollback, forced startup-failure recovery, uninstall/reinstall and purge on both OS versions, and deletes its fixture releases and tags. Merging a new stable VERSION on main publishes that version after release checks; publishing from stable tags is also supported. Existing releases are never replaced. No Go framework dependencies.
 
 ## Security and dependencies
 

@@ -92,7 +92,7 @@ func Apply(path string, c Config) error {
 		defer os.Remove(rollback)
 		rbErr = os.Rename(rollback,path)
 	}
-	if rbErr == nil { rbErr = Systemctl("restart") }
+	if rbErr == nil { _ = Systemctl("reset-failed"); rbErr = Systemctl("restart") }
 	if rbErr == nil { rbErr = Healthy() }
 	if rbErr != nil { return fmt.Errorf("apply failed (%v), rollback failed (%v)", err, rbErr) }
 	return fmt.Errorf("apply failed; previous configuration restored: %w", err)

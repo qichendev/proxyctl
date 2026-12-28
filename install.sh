@@ -75,6 +75,7 @@ activate(){
         if ! systemctl restart proxyctl.service || ! healthy; then
             echo 'Candidate failed, restoring previous version...' >&2
             switch_link current "$old"
+            systemctl reset-failed proxyctl.service >/dev/null 2>&1 || true
             systemctl restart proxyctl.service && healthy || die 'rollback failed; inspect journalctl -u proxyctl.service'
             die 'update failed; previous version restored'
         fi
@@ -91,7 +92,7 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 download(){
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$1" -o "$2"
+    curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$1" -o "$2"
 }
 if [[ -z $version ]]; then
     download "https://api.github.com/repos/$REPO/releases/latest" "$tmp/release.json"
@@ -113,6 +114,9 @@ for f in proxyctl install.sh uninstall.sh core-version config.json proxyctl.serv
     tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
     [[ -s $tmp/stage/$f ]] || die "missing package member: $f"
 done
+if tar -tzf "$tmp/$package" LICENSE >/dev/null 2>&1; then
+    tar -xOzf "$tmp/$package" LICENSE > "$tmp/stage/LICENSE"
+fi
 chmod 0755 "$tmp/stage/proxyctl"
 core=$(cat "$tmp/stage/core-version")
 [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid pinned core version'
@@ -128,16 +132,24 @@ chmod 0755 "$tmp/stage/sing-box"
 cfg="$tmp/stage/config.json"
 if [[ -f $ETC/config.json ]]; then cfg="$ETC/config.json"; fi
 "$tmp/stage/sing-box" check -c "$cfg" >/dev/null 2>&1 || die 'candidate core rejected configuration'
-# Each version is immutable; only replace a stale, incomplete stage never the active version.
+# Refuse unsupported unit changes before mutating installation paths.
+if [[ -n $old ]]; then
+    cmp -s "$tmp/stage/proxyctl.service" "$UNIT" || die 'service unit changed; manual migration required'
+fi
+# Each version is immutable, including retained previous versions.
 install -d -m 0755 "$BASE" "$BASE/versions"
 touch "$BASE/.managed"
 if [[ -e $BASE/$target ]]; then
     [[ -d $BASE/$target && ! -L $BASE/$target && -x $BASE/$target/proxyctl && -x $BASE/$target/sing-box ]] || die 'version directory conflict'
+    for f in proxyctl sing-box install.sh uninstall.sh core-version; do
+        [[ ! -L $BASE/$target/$f ]] && cmp -s "$tmp/stage/$f" "$BASE/$target/$f" || die "retained version differs from verified release: $f"
+    done
 else
     stage=$(mktemp -d "$BASE/versions/.stage.XXXXXX")
     chmod 0755 "$stage"
     install -m 0755 "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$stage/"
     install -m 0644 "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$stage/"
+    if [[ -f $tmp/stage/LICENSE ]]; then install -m 0644 "$tmp/stage/LICENSE" "$stage/"; fi
     mv -T "$stage" "$BASE/$target"
 fi
 if [[ -z $old ]]; then
@@ -151,9 +163,6 @@ if [[ -z $old ]]; then
     systemctl daemon-reload
     echo "Installed $version (service stopped). Import/select a node before sudo proxyctl start."
 else
-    # The v0.1 unit and config schema are stable across compatible releases.
-    # Refuse service changes rather than silently leaving a stale unit in place.
-    cmp -s "$tmp/stage/proxyctl.service" "$UNIT" || die 'service unit changed; manual migration required'
     activate "$target"
     echo "Installed $version"
 fi

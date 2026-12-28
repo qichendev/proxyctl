@@ -11,6 +11,11 @@ for arch in amd64 arm64; do
     mkdir "$stage"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$stage/proxyctl" ./cmd/proxyctl
     cp install.sh uninstall.sh assets/config.json assets/core-version assets/proxyctl.service "$stage/"
-    tar -C "$stage" -czf "dist/proxyctl_linux_$arch.tar.gz" proxyctl install.sh uninstall.sh core-version config.json proxyctl.service
+    members=(proxyctl install.sh uninstall.sh core-version config.json proxyctl.service)
+    if [[ -f LICENSE ]]; then
+        cp LICENSE "$stage/"
+        members+=(LICENSE)
+    fi
+    tar -C "$stage" -czf "dist/proxyctl_linux_$arch.tar.gz" "${members[@]}"
 done
 (cd dist && sha256sum proxyctl_linux_amd64.tar.gz proxyctl_linux_arm64.tar.gz > checksums.txt)
