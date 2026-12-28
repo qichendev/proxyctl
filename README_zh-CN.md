@@ -29,7 +29,7 @@ sudo bash install.sh
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash
 ```
 
-安装默认不启动服务，也不设置开机自启，需显式操作。依赖 Bash、curl、CA 证书、Python 3、tar、sha256sum、flock、systemd。
+安装使用固定的上游 SHA-256 校验值，无需 GitHub API Token。安装默认不启动服务，也不设置开机自启，需显式操作。依赖 Bash、curl、CA 证书、tar、sha256sum、flock、systemd。
 
 ## 使用
 

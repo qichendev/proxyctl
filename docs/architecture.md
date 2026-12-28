@@ -2,7 +2,7 @@
 
 ## Ownership and permissions
 
-- Bash bootstrap downloads versioned CLI artifacts and pinned sing-box from GitHub. All network downloads use HTTPS and require SHA-256 verification; upstream asset digest comes from the GitHub release API.
+- Bash bootstrap downloads versioned CLI artifacts and pinned sing-box from GitHub. All network downloads use HTTPS and require SHA-256 verification; upstream asset digests are pinned in assets/core-checksums.txt and independently compared against the authenticated upstream GitHub release API during CI. Installation uses the public latest-release redirect rather than the rate-limited JSON API.
 - Go standard-library CLI controls configuration and systemd. The CLI exits after work; no custom server/daemon. Mutation commands require root; status/env/exec work for normal users. Command arguments are passed to exec without interpolating shell strings.
 - sing-box is an external process under a systemd dynamic user, with configuration passed as a credential. The only managed inbound is mixed TCP on IPv4 loopback, port 7890. Direct is explicit; no TUN and no host firewall or DNS changes.
 - Scope only covers managed directories; marker files prevent overwriting unmanaged installations. All mutation operations share a nonblocking file lock under /run/proxyctl.
@@ -16,7 +16,7 @@
 /opt/proxyctl/.managed
 /opt/proxyctl/current -> versions/vX.Y.Z
 /opt/proxyctl/previous -> versions/vX.Y.Z
-/opt/proxyctl/versions/vX.Y.Z/{proxyctl,sing-box,install.sh,uninstall.sh,core-version}
+/opt/proxyctl/versions/vX.Y.Z/{proxyctl,sing-box,install.sh,uninstall.sh,core-version,core-checksums.txt}
 /etc/proxyctl/.managed
 /etc/proxyctl/config.json (0600, root-owned)
 /etc/systemd/system/proxyctl.service

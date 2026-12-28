@@ -10,8 +10,8 @@ for arch in amd64 arm64; do
     stage="$tmp/$arch"
     mkdir "$stage"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$stage/proxyctl" ./cmd/proxyctl
-    cp install.sh uninstall.sh assets/config.json assets/core-version assets/proxyctl.service "$stage/"
-    members=(proxyctl install.sh uninstall.sh core-version config.json proxyctl.service)
+    cp install.sh uninstall.sh assets/config.json assets/core-version assets/core-checksums.txt assets/proxyctl.service "$stage/"
+    members=(proxyctl install.sh uninstall.sh core-version core-checksums.txt config.json proxyctl.service)
     if [[ -f LICENSE ]]; then
         cp LICENSE "$stage/"
         members+=(LICENSE)

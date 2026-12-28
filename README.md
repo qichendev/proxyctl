@@ -9,9 +9,9 @@ A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 ## Supported platform
 
 - Ubuntu 22.04 and 24.04 with systemd; amd64 and arm64 release targets.
-- Required: Bash, curl, ca-certificates, Python 3, tar, sha256sum, flock, systemctl.
+- Required: Bash, curl, ca-certificates, tar, sha256sum, flock, systemctl.
 - Mixed HTTP/SOCKS inbound bound to **127.0.0.1:7890**. No TUN, firewall modifications, system proxy or background management daemon.
-- sing-box is downloaded separately from its upstream release, not embedded. The tested version is pinned in the package.
+- sing-box is downloaded separately from its upstream release, not embedded. The version and upstream SHA-256 digests are pinned in the package. No GitHub REST API token or Python runtime is needed to install.
 
 ## Install
 

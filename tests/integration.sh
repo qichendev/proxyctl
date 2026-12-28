@@ -12,6 +12,11 @@ export GH_TOKEN="${GH_TOKEN:?GitHub token needed to verify upstream release dige
 gh api "repos/SagerNet/sing-box/releases/tags/v$core" > "$tmp/core.json"
 digest=$(python3 -c 'import json,sys; print(next(a["digest"] for a in json.load(open(sys.argv[1]))["assets"] if a["name"]==sys.argv[2]))' "$tmp/core.json" "$asset")
 [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+pinned=$(awk -v file="$asset" '$2==file {print $1}' "$repo/assets/core-checksums.txt")
+[[ $digest == "sha256:$pinned" ]]
+arm_asset="sing-box-$core-linux-arm64.tar.gz"
+arm_digest=$(python3 -c 'import json,sys; print(next(a["digest"] for a in json.load(open(sys.argv[1]))["assets"] if a["name"]==sys.argv[2]))' "$tmp/core.json" "$arm_asset")
+[[ $arm_digest == "sha256:$(awk -v file="$arm_asset" '$2==file {print $1}' "$repo/assets/core-checksums.txt")" ]]
 curl -fSsL "https://github.com/SagerNet/sing-box/releases/download/v$core/$asset" -o "$tmp/$asset"
 printf '%s  %s\n' "${digest#sha256:}" "$tmp/$asset" | sha256sum -c -
 tar -xOzf "$tmp/$asset" "sing-box-$core-linux-amd64/sing-box" > "$tmp/sing-box"

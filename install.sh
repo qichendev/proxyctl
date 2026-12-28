@@ -28,7 +28,7 @@ done
 [[ ${ID:-} == ubuntu && ( ${VERSION_ID:-} == 22.04 || ${VERSION_ID:-} == 24.04 ) ]] || die 'Ubuntu 22.04 or 24.04 required'
 [[ -d /run/systemd/system ]] || die 'running systemd required'
 case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) die 'unsupported CPU architecture' ;; esac
-for cmd in curl python3 tar sha256sum flock systemctl install readlink; do
+for cmd in curl tar sha256sum flock systemctl install readlink; do
     command -v "$cmd" >/dev/null || die "missing prerequisite: $cmd"
 done
 install -d -m 0700 /run/proxyctl
@@ -95,9 +95,9 @@ download(){
     curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$1" -o "$2"
 }
 if [[ -z $version ]]; then
-    download "https://api.github.com/repos/$REPO/releases/latest" "$tmp/release.json"
-    version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag_name"])' "$tmp/release.json")
-    [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'no stable release found'
+    latest=$(curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest")
+    version=${latest##*/}
+    [[ $latest == "https://github.com/$REPO/releases/tag/$version" && $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'no stable release found'
 fi
 target="versions/$version"
 if [[ $old == "$target" ]]; then echo "Already installed: $version"; exit 0; fi
@@ -110,7 +110,7 @@ expected=$(awk -v file="$package" '$2==file {print $1}' "$tmp/checksums.txt")
 printf '%s  %s\n' "$expected" "$tmp/$package" | sha256sum -c -
 mkdir "$tmp/stage"
 # Extract only exact expected members as ordinary files (no archive paths or links).
-for f in proxyctl install.sh uninstall.sh core-version config.json proxyctl.service; do
+for f in proxyctl install.sh uninstall.sh core-version core-checksums.txt config.json proxyctl.service; do
     tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
     [[ -s $tmp/stage/$f ]] || die "missing package member: $f"
 done
@@ -121,11 +121,12 @@ chmod 0755 "$tmp/stage/proxyctl"
 core=$(cat "$tmp/stage/core-version")
 [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid pinned core version'
 corefile="sing-box-$core-linux-$arch.tar.gz"
-download "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v$core" "$tmp/core.json"
-digest=$(python3 -c 'import json,sys; a=[v for v in json.load(open(sys.argv[1]))["assets"] if v["name"]==sys.argv[2]]; print(a[0].get("digest") or "" if len(a)==1 else "")' "$tmp/core.json" "$corefile")
-[[ $digest =~ ^sha256:[0-9a-fA-F]{64}$ ]] || die 'upstream release has no verifiable SHA-256 digest'
+# Pin the upstream asset SHA-256 in the verified proxyctl release package.
+# The installer does not need an unauthenticated GitHub REST API request.
+digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
+[[ $digest =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed pinned upstream checksum'
 download "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile"
-printf '%s  %s\n' "${digest#sha256:}" "$tmp/$corefile" | sha256sum -c -
+printf '%s  %s\n' "$digest" "$tmp/$corefile" | sha256sum -c -
 tar -xOzf "$tmp/$corefile" "sing-box-$core-linux-$arch/sing-box" > "$tmp/stage/sing-box"
 chmod 0755 "$tmp/stage/sing-box"
 # Verify before changing the machine; reused config after ordinary uninstall is preserved.
@@ -141,14 +142,14 @@ install -d -m 0755 "$BASE" "$BASE/versions"
 touch "$BASE/.managed"
 if [[ -e $BASE/$target ]]; then
     [[ -d $BASE/$target && ! -L $BASE/$target && -x $BASE/$target/proxyctl && -x $BASE/$target/sing-box ]] || die 'version directory conflict'
-    for f in proxyctl sing-box install.sh uninstall.sh core-version; do
+    for f in proxyctl sing-box install.sh uninstall.sh core-version core-checksums.txt; do
         [[ ! -L $BASE/$target/$f ]] && cmp -s "$tmp/stage/$f" "$BASE/$target/$f" || die "retained version differs from verified release: $f"
     done
 else
     stage=$(mktemp -d "$BASE/versions/.stage.XXXXXX")
     chmod 0755 "$stage"
     install -m 0755 "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$stage/"
-    install -m 0644 "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$stage/"
+    install -m 0644 "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$tmp/stage/core-checksums.txt" "$stage/"
     if [[ -f $tmp/stage/LICENSE ]]; then install -m 0644 "$tmp/stage/LICENSE" "$stage/"; fi
     mv -T "$stage" "$BASE/$target"
 fi
