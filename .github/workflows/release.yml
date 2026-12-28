@@ -1,0 +1,98 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+permissions:
+  contents: read
+concurrency:
+  group: proxyctl-stable-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'qichendev/proxyctl'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Determine release version
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version=$(cat VERSION)
+          fi
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release $version already exists; nothing to publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "$GITHUB_REF_TYPE" != tag ]] && gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$version" >/dev/null 2>&1; then
+              echo "Refusing to publish an existing tag from a branch build; publish from that tag." >&2
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-go@v5
+        if: steps.target.outputs.publish == 'true'
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - if: steps.target.outputs.publish == 'true'
+        run: go vet ./... && go test -race ./... && bash tests/check-scripts.sh
+      - name: Build integration test binary
+        if: steps.target.outputs.publish == 'true'
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -o dist/proxyctl ./cmd/proxyctl
+      - if: steps.target.outputs.publish == 'true'
+        run: bash tests/integration.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Package releases
+        if: steps.target.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: bash scripts/package.sh "$VERSION"
+      - name: Publish stable release
+        if: steps.target.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            target=(--verify-tag)
+          else
+            target=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$VERSION" dist/proxyctl_linux_*.tar.gz dist/checksums.txt "${target[@]}" --generate-notes --latest
+      - name: Verify the public default curl installer and latest update
+        if: steps.target.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          trap 'sudo bash uninstall.sh --purge || true' EXIT
+          for i in {1..20}; do
+            if [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) == "$VERSION" ]]; then break; fi
+            sleep 3
+          done
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) == "$VERSION" ]]
+          curl --retry 5 --retry-all-errors -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh" | sudo bash
+          proxyctl version | grep -Fx "proxyctl $VERSION"
+          sudo proxyctl start
+          sudo systemctl is-active --quiet proxyctl.service
+          sudo proxyctl update
+          proxyctl version | grep -Fx "proxyctl $VERSION"
+          sudo proxyctl uninstall --purge
+          sudo test ! -e /opt/proxyctl
+          sudo test ! -e /etc/proxyctl

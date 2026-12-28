@@ -1,0 +1,12 @@
+{
+  "log": {"level": "info"},
+  "inbounds": [
+    {
+      "type": "mixed", "tag": "mixed-in",
+      "listen": "127.0.0.1", "listen_port": 7890,
+      "set_system_proxy": false
+    }
+  ],
+  "outbounds": [{"type": "direct", "tag": "direct"}],
+  "route": {"final": "direct"}
+}
