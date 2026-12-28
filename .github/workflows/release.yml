@@ -1,0 +1,30 @@
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - run: go test ./...
+      - run: bash tests/check-scripts.sh
+      - name: Build integration test binary
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -o dist/proxyctl ./cmd/proxyctl
+      - run: bash tests/integration.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Package releases
+        run: bash scripts/package.sh "$GITHUB_REF_NAME"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/proxyctl_linux_*.tar.gz dist/checksums.txt --verify-tag --generate-notes

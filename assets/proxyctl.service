@@ -1,0 +1,27 @@
+# Managed by proxyctl
+[Unit]
+Description=proxyctl managed sing-box proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=config.json:/etc/proxyctl/config.json
+ExecStart=/opt/proxyctl/current/sing-box run -c ${CREDENTIALS_DIRECTORY}/config.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: bash tests/check-scripts.sh
+      - run: |
+          mkdir -p dist
+          CGO_ENABLED=0 go build -trimpath -o dist/proxyctl ./cmd/proxyctl
+          dist/proxyctl --help
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/proxyctl-arm64 ./cmd/proxyctl
+      - run: bash tests/integration.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

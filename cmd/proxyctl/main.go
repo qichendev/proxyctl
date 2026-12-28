@@ -1,0 +1,150 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+
+	"github.com/qichendev/proxyctl/internal/manager"
+)
+
+var version = "dev"
+
+const help = `proxyctl - CLI-only sing-box manager
+
+Usage:
+  proxyctl start|stop|restart|enable|disable
+  proxyctl status [--json]
+  proxyctl logs [-f]
+  proxyctl version
+  proxyctl config check
+  proxyctl node import <file|->       Import native sing-box outbounds
+  proxyctl node list [--json]         Redacted node list
+  proxyctl node use <tag>             Select a node (or direct)
+  proxyctl node remove <tag>
+  proxyctl env [--unset]              Print shell exports
+  proxyctl exec -- <command> [args]   Run a command with proxy environment
+  proxyctl update [--version vX.Y.Z]
+  proxyctl rollback
+  proxyctl uninstall [--purge]
+  proxyctl help
+
+Use sudo for configuration and service changes. No interactive UI.
+`
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() >= 0 { os.Exit(exit.ExitCode()) }
+		fmt.Fprintln(os.Stderr, "proxyctl:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args)==0 { fmt.Print(help); return nil }
+	rest := args[1:]
+	switch args[0] {
+	case "help", "--help", "-h": fmt.Print(help); return nil
+	case "version", "--version":
+		if len(rest)!=0 { return usage() }
+		fmt.Println("proxyctl", version)
+		return manager.Command(manager.CorePath,"version")
+	case "status":
+		if len(rest)>1 || (len(rest)==1 && rest[0]!="--json") { return usage() }
+		s := map[string]string{"service":manager.Query("is-active"),"autostart":manager.Query("is-enabled"),
+			"mixed":"127.0.0.1:7890","node":"unavailable (run with sudo)","version":version}
+		if c,err:=manager.Load(manager.ConfigPath); err==nil { s["node"]=c.Route["final"] }
+		if len(rest)==1 { return json.NewEncoder(os.Stdout).Encode(s) }
+		for _, k:=range []string{"version","service","autostart","mixed","node"} { fmt.Printf("%-12s %s\n",k,s[k]) }
+		return nil
+	case "start","stop","restart","enable","disable":
+		if len(rest)!=0 { return usage() }
+		unlock,err:=manager.Lock(); if err!=nil { return err }; defer unlock()
+		if args[0]=="start" || args[0]=="restart" { if err=manager.Check(manager.ConfigPath); err!=nil { return err } }
+		if err=manager.Systemctl(args[0]); err!=nil { return err }
+		if args[0]=="start" || args[0]=="restart" { return manager.Healthy() }
+		return nil
+	case "logs":
+		if len(rest)>1 || (len(rest)==1 && rest[0]!="-f") { return usage() }
+		// Follow should remain live until interrupted, not time out.
+		a:=append([]string{"-u",manager.Unit,"-n","100","--no-pager"},rest...)
+		cmd:=exec.Command("/usr/bin/journalctl",a...); cmd.Stdout=os.Stdout; cmd.Stderr=os.Stderr
+		return cmd.Run()
+	case "config":
+		if len(rest)!=1 || rest[0]!="check" { return usage() }
+		if os.Geteuid()!=0 { return errors.New("config check requires sudo") }
+		if err:=manager.Check(manager.ConfigPath); err!=nil {return err}; fmt.Println("Configuration valid"); return nil
+	case "node": return node(rest)
+	case "env":
+		if len(rest)>1 || (len(rest)==1 && rest[0]!="--unset") { return usage() }
+		if len(rest)==1 { fmt.Println("unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY"); return nil }
+		fmt.Print("export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 all_proxy=socks5h://127.0.0.1:7890\n")
+		fmt.Print("export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1\n")
+		return nil
+	case "exec":
+		if len(rest)<2 || rest[0]!="--" { return usage() }
+		cmd:=exec.Command(rest[1],rest[2:]...)
+		env:=[]string{}
+		for _, e:=range os.Environ(){ key,_,_:=strings.Cut(e,"="); switch strings.ToLower(key){case "http_proxy","https_proxy","all_proxy","no_proxy": continue}; env=append(env,e) }
+		cmd.Env=append(env,"http_proxy=http://127.0.0.1:7890","https_proxy=http://127.0.0.1:7890","all_proxy=socks5h://127.0.0.1:7890","HTTP_PROXY=http://127.0.0.1:7890","HTTPS_PROXY=http://127.0.0.1:7890","ALL_PROXY=socks5h://127.0.0.1:7890","no_proxy=localhost,127.0.0.1,::1","NO_PROXY=localhost,127.0.0.1,::1")
+		cmd.Stdin,cmd.Stdout,cmd.Stderr=os.Stdin,os.Stdout,os.Stderr
+		return cmd.Run()
+	case "update","rollback","uninstall":
+		if os.Geteuid()!=0 {return errors.New("this operation requires sudo")}
+		path:="/opt/proxyctl/current/install.sh"
+		var a []string
+		switch args[0]{
+		case "update": a=append([]string{"--update"},rest...)
+		case "rollback": a=append([]string{"--rollback"},rest...)
+		case "uninstall": path="/opt/proxyctl/current/uninstall.sh"; a=rest
+		}
+		cmd:=exec.Command("/bin/bash",append([]string{path},a...)...)
+		cmd.Stdin,cmd.Stdout,cmd.Stderr=os.Stdin,os.Stdout,os.Stderr
+		return cmd.Run()
+	default: return usage()
+	}
+}
+
+func usage() error { return errors.New("invalid command or arguments; see proxyctl help") }
+
+func node(args []string) error {
+	if len(args)==0 {return usage()}
+	if os.Geteuid()!=0 {return errors.New("node management requires sudo")}
+	unlock,err:=manager.Lock(); if err!=nil{return err}; defer unlock()
+	c,err:=manager.Load(manager.ConfigPath); if err!=nil{return err}
+	switch args[0]{
+	case "list":
+		if len(args)>2 || (len(args)==2 && args[1]!="--json") {return usage()}
+		type row struct{Tag string `json:"tag"`; Type string `json:"type"`; Selected bool `json:"selected"`}
+		rows:=[]row{}
+		for _,n:=range c.Outbounds { tag,_:=n["tag"].(string); typ,_:=n["type"].(string); rows=append(rows,row{tag,typ,c.Route["final"]==tag}) }
+		if len(args)==2{return json.NewEncoder(os.Stdout).Encode(rows)}
+		fmt.Printf("%-32s %-16s %s\n","TAG","TYPE","SELECTED")
+		for _,r:=range rows {fmt.Printf("%-32s %-16s %t\n",r.Tag,r.Type,r.Selected)}
+		return nil
+	case "import":
+		if len(args)!=2{return usage()}
+		var reader io.Reader=os.Stdin
+		if args[1]!="-" { f,err:=os.Open(args[1]); if err!=nil{return err}; defer f.Close(); reader=f }
+		b,err:=manager.ReadLimited(reader); if err!=nil{return err}
+		nodes,err:=manager.ParseNodes(b); if err!=nil{return err}
+		c.Outbounds=append(c.Outbounds,nodes...)
+	case "use":
+		if len(args)!=2{return usage()}; c.Route["final"]=args[1]
+	case "remove":
+		if len(args)!=2 || args[1]=="direct"{return usage()}
+		if c.Route["final"]==args[1]{return errors.New("select another node before removing the active node")}
+		found:=false
+		for i,n:=range c.Outbounds {if n["tag"]==args[1]{c.Outbounds=append(c.Outbounds[:i],c.Outbounds[i+1:]...); found=true; break}}
+		if !found{return errors.New("node not found")}
+	default:return usage()
+	}
+	if err=manager.Apply(manager.ConfigPath,c); err!=nil{return err}
+	fmt.Println("Configuration applied")
+	return nil
+}
