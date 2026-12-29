@@ -4,7 +4,7 @@ COPY go.mod VERSION ./
 COPY cmd ./cmd
 COPY internal ./internal
 COPY assets ./assets
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$(cat VERSION)" -o /out/proxyctl ./cmd/proxyctl
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/qichendev/proxyctl/internal/manager.Runtime=docker -X main.version=$(cat VERSION)" -o /out/proxyctl ./cmd/proxyctl
 RUN set -eu; arch=$(go env GOARCH); core=$(cat assets/core-version); \
     pkg="sing-box-$core-linux-$arch.tar.gz"; \
     curl --retry 3 -fsSL "https://github.com/SagerNet/sing-box/releases/download/v$core/$pkg" -o "$pkg"; \
@@ -13,13 +13,16 @@ RUN set -eu; arch=$(go env GOARCH); core=$(cat assets/core-version); \
 
 FROM ubuntu:24.04
 LABEL org.opencontainers.image.source="https://github.com/qichendev/proxyctl"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iputils-ping iproute2 dnsutils util-linux \
+    && groupadd -g 10001 proxyctl && useradd -m -u 10001 -g proxyctl -s /bin/bash proxyctl \
     && rm -rf /var/lib/apt/lists/* && mkdir -p /etc/proxyctl \
     && chown 10001:10001 /etc/proxyctl && chmod 700 /etc/proxyctl
 COPY --from=build /out/ /opt/proxyctl/current/
 COPY --chmod=0755 docker/proxyctl /usr/local/bin/proxyctl
 RUN ln -s /opt/proxyctl/current/sing-box /usr/local/bin/sing-box
 COPY --chown=10001:10001 --chmod=0600 assets/config.json /etc/proxyctl/config.json
+ENV HOME=/home/proxyctl
+WORKDIR /home/proxyctl
 USER 10001:10001
 RUN proxyctl version && sing-box check -c /etc/proxyctl/config.json
 CMD ["sing-box","run","-c","/etc/proxyctl/config.json"]

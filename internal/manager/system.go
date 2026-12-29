@@ -14,12 +14,27 @@ import (
 const Unit = "proxyctl.service"
 const LockPath = "/run/proxyctl/operation.lock"
 
+// Set at link time only in the container image.
+var Runtime = "systemd"
+
+func CanManage() bool {
+	if Runtime == "docker" {
+		return os.Geteuid() == 10001
+	}
+	return os.Geteuid() == 0
+}
+
 func Lock() (func(), error) {
-	if os.Geteuid() != 0 { return nil, errors.New("this operation requires sudo") }
+	if !CanManage() { return nil, errors.New("use the proxyctl image user or sudo on the host") }
+	path := LockPath
+	if Runtime == "docker" {
+		path = "/etc/proxyctl/.operation.lock"
+	} else {
 	if err := os.Mkdir("/run/proxyctl", 0700); err != nil && !os.IsExist(err) { return nil, err }
-	fd, err := syscall.Open(LockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	}
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil { return nil, err }
-	f := os.NewFile(uintptr(fd), LockPath)
+	f := os.NewFile(uintptr(fd), path)
 	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
 		return nil, errors.New("another proxyctl operation is running")
@@ -40,6 +55,13 @@ func Systemctl(args ...string) error {
 }
 
 func Query(arg string) string {
+	if Runtime == "docker" {
+		if arg == "is-enabled" { return "managed by Docker" }
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:7890", time.Second)
+		if err != nil { return "listener unavailable" }
+		conn.Close()
+		return "listening"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, _ := exec.CommandContext(ctx, "/usr/bin/systemctl", arg, Unit).Output()
@@ -80,7 +102,7 @@ func Apply(path string, c Config) error {
 	if err != nil { return err }
 	defer os.Remove(staged)
 	if err = Check(staged); err != nil { return err }
-	wasActive := Query("is-active") == "active"
+	wasActive := Runtime != "docker" && Query("is-active") == "active"
 	if err = os.Rename(staged,path); err != nil { return err }
 	if !wasActive { return nil }
 	if err = Systemctl("restart"); err == nil { err = Healthy() }
