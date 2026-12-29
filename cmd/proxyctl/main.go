@@ -28,9 +28,9 @@ Usage:
   proxyctl node remove <tag>
   proxyctl env [--unset]              Print shell exports
   proxyctl exec -- <command> [args]   Run a command with proxy environment
-  proxyctl update [--version vX.Y.Z]
-  proxyctl rollback
-  proxyctl uninstall [--purge]
+  proxyctl update [--version vX.Y.Z] [--quiet]
+  proxyctl rollback [--quiet]
+  proxyctl uninstall [--purge] [--quiet]
   proxyctl help
 
 Use sudo for configuration and service changes. No interactive UI.

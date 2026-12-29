@@ -35,9 +35,13 @@ Ordinary uninstall retains /etc/proxyctl; purge deletes it. Neither operation re
 
 No TUI or interactive menu. Bare proxyctl prints help. Avoid compiled external CLI/UI framework dependencies until required.
 
+## Lifecycle command output (v0.1.1)
+
+The installer, update, rollback and uninstall scripts report numbered phases on stderr and include a failure phase on errors without exposing configuration credentials. Actual curl transfer statistics are enabled when stderr is a terminal, while redirected output uses plain newline-delimited stages. The `--quiet` option suppresses normal messages and retains errors and non-zero exit codes. Runtime operations and file ownership rules are unchanged.
+
 ## Release gate
 
 - Run unit tests, Go vet, both architecture builds and a real disposable Ubuntu systemd smoke test.
-- The release-lifecycle workflow publishes two unique non-latest fixture releases, exercises the actual curl installer and lifecycle commands on Ubuntu 22.04 and 24.04 hosted runners, injects a candidate-only systemd startup failure, and deletes its temporary releases/tags.
+- The release-lifecycle workflow publishes two unique non-latest fixture releases, exercises the actual curl installer and lifecycle commands on Ubuntu 22.04 and 24.04 hosted runners, injects a candidate-only systemd startup failure, verifies real terminal and redirected progress output plus quiet mode, checks upgrades from v0.1.0, and deletes its temporary releases/tags.
 - The stable release workflow publishes the new VERSION from main (or a stable tag) after integration checks, then tests the default public curl/latest path for main releases.
 - Confirm release asset SHA-256 availability and core version compatibility. Choose a project license. Do not merge a new VERSION until CI and the release-lifecycle workflow succeed.
