@@ -45,11 +45,38 @@ func main() {
 	}
 }
 
+func printHelp() {
+	if manager.Runtime != "docker" { fmt.Print(help); return }
+	fmt.Print(`proxyctl - Docker
+  proxyctl status [--json]      Listener state and saved node
+  proxyctl version
+  proxyctl config check
+  proxyctl node import <file|->
+  proxyctl node list [--json]
+  proxyctl node use <tag>
+  proxyctl node remove <tag>
+  proxyctl env [--unset]
+  proxyctl exec -- <command> [args]
+
+Restart the container after changing nodes. Use docker logs on the host.
+`)
+}
+
 func run(args []string) error {
-	if len(args)==0 { fmt.Print(help); return nil }
+	if len(args)==0 { printHelp(); return nil }
+	if manager.Runtime == "docker" {
+		switch args[0] {
+		case "start","stop","restart","logs":
+			return fmt.Errorf("on the host run: docker %s <container>", args[0])
+		case "enable","disable":
+			return errors.New("configure the Docker restart policy on the host")
+		case "update","rollback","uninstall":
+			return errors.New("manage the image and container on the Docker host")
+		}
+	}
 	rest := args[1:]
 	switch args[0] {
-	case "help", "--help", "-h": fmt.Print(help); return nil
+	case "help", "--help", "-h": printHelp(); return nil
 	case "version", "--version":
 		if len(rest)!=0 { return usage() }
 		fmt.Println("proxyctl", version)
@@ -59,8 +86,14 @@ func run(args []string) error {
 		s := map[string]string{"service":manager.Query("is-active"),"autostart":manager.Query("is-enabled"),
 			"mixed":"127.0.0.1:7890","node":"unavailable (run with sudo)","version":version}
 		if c,err:=manager.Load(manager.ConfigPath); err==nil { s["node"]=c.Route["final"] }
+		keys := []string{"version","service","autostart","mixed","node"}
+		if manager.Runtime == "docker" {
+			s["runtime"]="docker"
+			s["node_source"]="saved config (restart after changes)"
+			keys=append(keys,"runtime","node_source")
+		}
 		if len(rest)==1 { return json.NewEncoder(os.Stdout).Encode(s) }
-		for _, k:=range []string{"version","service","autostart","mixed","node"} { fmt.Printf("%-12s %s\n",k,s[k]) }
+		for _, k:=range keys { fmt.Printf("%-12s %s\n",k,s[k]) }
 		return nil
 	case "start","stop","restart","enable","disable":
 		if len(rest)!=0 { return usage() }
@@ -77,7 +110,7 @@ func run(args []string) error {
 		return cmd.Run()
 	case "config":
 		if len(rest)!=1 || rest[0]!="check" { return usage() }
-		if os.Geteuid()!=0 { return errors.New("config check requires sudo") }
+		if !manager.CanManage() {return errors.New("use the proxyctl image user or sudo on the host")}
 		if err:=manager.Check(manager.ConfigPath); err!=nil {return err}; fmt.Println("Configuration valid"); return nil
 	case "node": return node(rest)
 	case "env":
@@ -114,7 +147,7 @@ func usage() error { return errors.New("invalid command or arguments; see proxyc
 
 func node(args []string) error {
 	if len(args)==0 {return usage()}
-	if os.Geteuid()!=0 {return errors.New("node management requires sudo")}
+	if !manager.CanManage() {return errors.New("use the proxyctl image user or sudo on the host")}
 	unlock,err:=manager.Lock(); if err!=nil{return err}; defer unlock()
 	c,err:=manager.Load(manager.ConfigPath); if err!=nil{return err}
 	switch args[0]{
@@ -145,6 +178,7 @@ func node(args []string) error {
 	default:return usage()
 	}
 	if err=manager.Apply(manager.ConfigPath,c); err!=nil{return err}
+	if manager.Runtime=="docker" {fmt.Println("Configuration saved. Restart the container to apply changes."); return nil}
 	fmt.Println("Configuration applied")
 	return nil
 }

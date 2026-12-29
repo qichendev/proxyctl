@@ -1,11 +1,10 @@
 #!/bin/sh
 set -eu
-case "${1-}:${2-}" in
-    node:import|node:use|node:remove)
+# Preserve the existing root CLI entry point without creating root-owned files.
+case "${1-}" in
+    node|config)
         if [ "$(id -u)" = 0 ]; then
-            /opt/proxyctl/current/proxyctl "$@"
-            chown 10001:10001 /etc/proxyctl/config.json
-            exit 0
+            exec /usr/bin/setpriv --reuid=10001 --regid=10001 --clear-groups /opt/proxyctl/current/proxyctl "$@"
         fi ;;
 esac
 exec /opt/proxyctl/current/proxyctl "$@"
