@@ -1,0 +1,11 @@
+**
+!go.mod
+!VERSION
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!assets/
+!assets/**
+!docker/
+!docker/proxyctl

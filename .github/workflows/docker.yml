@@ -1,0 +1,65 @@
+name: Docker
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/qichendev/proxyctl
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test native image
+        run: |
+          docker build --label org.opencontainers.image.revision="$GITHUB_SHA" --label org.opencontainers.image.version="$(cat VERSION)" -t "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}" .
+          bash tests/docker.sh "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
+      - name: Push tested image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$GITHUB_SHA-${{ matrix.arch }}"
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish multi-platform manifest
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:$version" -t "$IMAGE:$GITHUB_SHA" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          docker buildx imagetools inspect "$IMAGE:$version"
+          docker pull "$IMAGE:latest"
+          docker run --rm "$IMAGE:latest" proxyctl version
+      - name: Check anonymous access
+        run: |
+          docker logout ghcr.io
+          docker --config "$(mktemp -d)" pull "$IMAGE:latest" || echo "::warning::Anonymous pull failed. Check GHCR package visibility."
