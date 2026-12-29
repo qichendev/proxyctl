@@ -63,3 +63,46 @@ jobs:
         run: |
           docker logout ghcr.io
           docker --config "$(mktemp -d)" pull "$IMAGE:latest" || echo "::warning::Anonymous pull failed. Check GHCR package visibility."
+  dockerhub:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Mirror verified multi-platform image to Docker Hub
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HUB_USER" || -z "$HUB_TOKEN" ]]; then
+            echo "::warning::Docker Hub sync skipped. Configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN, then run Docker on main."
+            exit 0
+          fi
+          version=$(cat VERSION)
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ $HUB_USER =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y skopeo
+          fi
+          auth=$(mktemp -d)
+          trap 'rm -rf "$auth"' EXIT
+          export REGISTRY_AUTH_FILE="$auth/auth.json"
+          printf '%s' "$GH_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          printf '%s' "$HUB_TOKEN" | skopeo login --username "$HUB_USER" --password-stdin docker.io
+          src="docker://$IMAGE:$GITHUB_SHA"
+          dst="docker://docker.io/$HUB_USER/proxyctl"
+          skopeo inspect --raw "$src" > "$auth/source"
+          jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | contains(["amd64","arm64"])' "$auth/source"
+          for tag in "$GITHUB_SHA" "$version" latest; do
+            test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+            skopeo copy --all --preserve-digests --retry-times 3 "$src" "$dst:$tag"
+            skopeo inspect --raw "$dst:$tag" > "$auth/target"
+            cmp "$auth/source" "$auth/target"
+          done
+          echo '{}' > "$auth/anonymous.json"
+          skopeo inspect --authfile "$auth/anonymous.json" --raw "$dst:latest" >/dev/null || echo "::warning::Check Docker Hub public visibility"
