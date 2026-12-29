@@ -28,6 +28,22 @@ docker run --rm -d --name "$name-http" --network "container:$name" busybox:1.37 
 trap 'docker rm -f "$name-http" || true; cleanup' EXIT
 docker exec "$name" curl -fsS --retry 5 --retry-connrefused --max-time 10 --noproxy '' -x http://127.0.0.1:7890 http://127.0.0.1:18080/hostname
 
+printf '%s\n' '{"outbounds":[{"type":"selector","tag":"skip"},{"type":"socks","tag":"剩余流量","server":"example.org","server_port":123},{"type":"socks","tag":"🇺🇸 美国01 Hyper","server":"example.org","server_port":1080}]}' |
+    docker exec -i "$name-http" sh -c 'cat >/etc/feed'
+printf '%s\n' 'http://127.0.0.1:18080/feed?token=private-test' | docker exec -i "$name" proxyctl sub add - --name demo
+docker exec "$name" proxyctl sub list | grep -Fx '1 demo 1'
+docker exec "$name" proxyctl node list --filter 美国 --json | jq -e 'length==1 and .[0].number==2'
+docker exec "$name" proxyctl node use '美国01 Hyper'
+docker exec "$name" proxyctl sub update
+docker exec "$name" proxyctl node list --json | jq -e '.[2].selected'
+docker exec "$name" sh -ec 'test "$(stat -c %a /etc/proxyctl/subscriptions.json)" = 600'
+before=$(docker exec "$name" sha256sum /etc/proxyctl/config.json /etc/proxyctl/subscriptions.json)
+docker exec "$name-http" sh -c 'echo invalid >/etc/feed'
+if docker exec "$name" proxyctl sub update 1; then exit 1; fi
+if docker exec "$name" proxyctl sub remove 1; then exit 1; fi
+test "$before" = "$(docker exec "$name" sha256sum /etc/proxyctl/config.json /etc/proxyctl/subscriptions.json)"
+docker exec "$name" proxyctl node use direct
+docker exec "$name" proxyctl sub remove 1
 docker rm -f "$name-http"
 trap cleanup EXIT
 docker rm -f "$name"

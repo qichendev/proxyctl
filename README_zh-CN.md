@@ -88,6 +88,28 @@ curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/uninstall.s
 
 ## 开发状态
 
-当前阶段为基础生命周期和手动节点管理，自动订阅、实时延迟测试、规则分流和 TUN 尚未实现。CI 会在 Ubuntu 22.04/24.04 上测试实际 curl 安装、更新、回滚、故障恢复、卸载与清除配置；临时测试 Release 会在验证后删除。详见 [架构和路线图](docs/architecture.md)。核心命令仅使用 Go 标准库，减少依赖和构建复杂度。
+当前阶段为基础生命周期和手动节点管理，自动订阅、实时延迟测试、规则分流和 TUN 尚未实现。CI 会在 Ubuntu 22.04/24.04 上测试实际 curl 安装、更新、回滚、故障恢复、卸载与清除配置；临时测试 Release 会在验证后删除。详见 [架构和路线图](docs/architecture.md)。
 
 本地混合端口默认无认证，服务器上的其他本地用户也可能使用，不能直接暴露给公网。配置文件和源节点文件可能含凭证，应妥善保护。
+
+## Subscriptions / 订阅 (v0.2.0)
+
+Run in the container as proxyctl or in a root Bash shell on Ubuntu. 在容器内执行，宿主机安装版请用 root。
+
+```bash
+read -rsp 'Subscription URL: ' url; echo
+printf '%s\n' "$url" | proxyctl sub add - --name airport
+unset url
+proxyctl sub list
+proxyctl node list --filter 美国
+proxyctl node use '美国01 Hyper'  # or use the displayed number
+proxyctl sub update 1
+# proxyctl sub update             # refresh all
+# proxyctl node use direct
+# proxyctl sub remove 1
+```
+
+Restart the Docker container from the host after changes. 容器修改后请在宿主机执行 `docker restart proxyctl`。
+Use trusted HTTPS feeds only. URLs are saved in /etc/proxyctl/subscriptions.json (0600).
+Supports sing-box outbounds, common Clash proxies and plain/Base64 URI lists (SS, VMess, VLESS, Trojan, HY2, TUIC). Prefer native sing-box for advanced options. Unsupported entries may be skipped. Limits: 4 MiB, 1000 entries per source. Refresh is manual. Names must be unique within a feed. Select a different node before removing the active one.
+仅使用可信 HTTPS 订阅。推荐原生 sing-box JSON。高级参数可能无法转换，同源重名只保留一个。手动更新，当前节点消失时拒绝变更。编号可能变化，请以列表为准。

@@ -22,9 +22,13 @@ Usage:
   proxyctl logs [-f]
   proxyctl version
   proxyctl config check
+  proxyctl sub add <url|-> [--name name]
+  proxyctl sub list
+  proxyctl sub update [id]
+  proxyctl sub remove <id>
   proxyctl node import <file|->       Import native sing-box outbounds
-  proxyctl node list [--json]         Redacted node list
-  proxyctl node use <tag>             Select a node (or direct)
+  proxyctl node list [--json] [--filter text]         Redacted node list
+  proxyctl node use <tag|number|name>             Select a node (or direct)
   proxyctl node remove <tag>
   proxyctl env [--unset]              Print shell exports
   proxyctl exec -- <command> [args]   Run a command with proxy environment
@@ -51,9 +55,13 @@ func printHelp() {
   proxyctl status [--json]      Listener state and saved node
   proxyctl version
   proxyctl config check
+  proxyctl sub add <url|-> [--name name]
+  proxyctl sub list
+  proxyctl sub update [id]
+  proxyctl sub remove <id>
   proxyctl node import <file|->
-  proxyctl node list [--json]
-  proxyctl node use <tag>
+  proxyctl node list [--json] [--filter text]
+  proxyctl node use <tag|number|name>
   proxyctl node remove <tag>
   proxyctl env [--unset]
   proxyctl exec -- <command> [args]
@@ -112,6 +120,7 @@ func run(args []string) error {
 		if len(rest)!=1 || rest[0]!="check" { return usage() }
 		if !manager.CanManage() {return errors.New("use the proxyctl image user or sudo on the host")}
 		if err:=manager.Check(manager.ConfigPath); err!=nil {return err}; fmt.Println("Configuration valid"); return nil
+	case "sub": return subscription(rest)
 	case "node": return node(rest)
 	case "env":
 		if len(rest)>1 || (len(rest)==1 && rest[0]!="--unset") { return usage() }
@@ -150,16 +159,10 @@ func node(args []string) error {
 	if !manager.CanManage() {return errors.New("use the proxyctl image user or sudo on the host")}
 	unlock,err:=manager.Lock(); if err!=nil{return err}; defer unlock()
 	c,err:=manager.Load(manager.ConfigPath); if err!=nil{return err}
+	s,err:=readSources(); if err!=nil{return err}
+	names:=s.names()
 	switch args[0]{
-	case "list":
-		if len(args)>2 || (len(args)==2 && args[1]!="--json") {return usage()}
-		type row struct{Tag string `json:"tag"`; Type string `json:"type"`; Selected bool `json:"selected"`}
-		rows:=[]row{}
-		for _,n:=range c.Outbounds { tag,_:=n["tag"].(string); typ,_:=n["type"].(string); rows=append(rows,row{tag,typ,c.Route["final"]==tag}) }
-		if len(args)==2{return json.NewEncoder(os.Stdout).Encode(rows)}
-		fmt.Printf("%-32s %-16s %s\n","TAG","TYPE","SELECTED")
-		for _,r:=range rows {fmt.Printf("%-32s %-16s %t\n",r.Tag,r.Type,r.Selected)}
-		return nil
+	case "list": return listNodes(c,names,args[1:])
 	case "import":
 		if len(args)!=2{return usage()}
 		var reader io.Reader=os.Stdin
@@ -168,9 +171,10 @@ func node(args []string) error {
 		nodes,err:=manager.ParseNodes(b); if err!=nil{return err}
 		c.Outbounds=append(c.Outbounds,nodes...)
 	case "use":
-		if len(args)!=2{return usage()}; c.Route["final"]=args[1]
+		if len(args)!=2{return usage()}; tag,e:=resolve(c,names,args[1]); if e!=nil{return e}; c.Route["final"]=tag
 	case "remove":
 		if len(args)!=2 || args[1]=="direct"{return usage()}
+		if names[args[1]]!="" {return errors.New("managed node: use sub remove <id>")}
 		if c.Route["final"]==args[1]{return errors.New("select another node before removing the active node")}
 		found:=false
 		for i,n:=range c.Outbounds {if n["tag"]==args[1]{c.Outbounds=append(c.Outbounds[:i],c.Outbounds[i+1:]...); found=true; break}}
