@@ -13,8 +13,10 @@ RUN set -eu; arch=$(go env GOARCH); core=$(cat assets/core-version); \
 
 FROM ubuntu:24.04
 LABEL org.opencontainers.image.source="https://github.com/qichendev/proxyctl"
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iputils-ping iproute2 dnsutils util-linux libcap2-bin \
-    && groupadd -g 10001 proxyctl && useradd -m -u 10001 -g proxyctl -s /bin/bash proxyctl \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl iputils-ping iproute2 dnsutils util-linux libcap2-bin sudo \
+    && groupadd -g 10001 proxyctl && useradd -m -u 10001 -g proxyctl -G sudo -s /bin/bash proxyctl \
+    && echo 'proxyctl ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/proxyctl \
+    && chmod 0440 /etc/sudoers.d/proxyctl \
     && rm -rf /var/lib/apt/lists/* && mkdir -p /etc/proxyctl \
     && chown 10001:10001 /etc/proxyctl && chmod 700 /etc/proxyctl
 COPY --from=build /out/ /opt/proxyctl/current/
