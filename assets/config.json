@@ -7,6 +7,9 @@
       "set_system_proxy": false
     }
   ],
-  "outbounds": [{"type": "direct", "tag": "direct"}],
-  "route": {"final": "direct"}
+  "outbounds": [
+    {"type": "direct", "tag": "direct"},
+    {"type": "selector", "tag": "proxy", "outbounds": ["direct"], "default": "direct"}
+  ],
+  "route": {"final": "proxy"}
 }

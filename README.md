@@ -133,9 +133,9 @@ The local proxy is unauthenticated and reachable by users on the same host; do n
 
 sing-box is an independent upstream project (https://github.com/SagerNet/sing-box). Its license applies to its binary. The proxyctl project license is to be selected by the repository owner before release.
 
-## Subscriptions / 订阅 (v0.2.0)
+## Subscriptions, hot-switching & Docker TUN (v0.2.0+)
 
-Run in the container as proxyctl or in a root Bash shell on Ubuntu. 在容器内执行，宿主机安装版请用 root。
+See [DOCKER.md](DOCKER.md) for container-level transparent proxy (`--cap-add=NET_ADMIN --device=/dev/net/tun`, `proxyctl tun enable`, `PROXYCTL_TUN=1`), in-container auto-reload (`proxyctl serve`), and scheduled subscription refresh (`PROXYCTL_SUB_INTERVAL`).
 
 ```bash
 read -rsp 'Subscription URL: ' url; echo
@@ -143,14 +143,12 @@ printf '%s\n' "$url" | proxyctl sub add - --name airport
 unset url
 proxyctl sub list
 proxyctl node list --filter 美国
-proxyctl node use '美国01 Hyper'  # or use the displayed number
-proxyctl sub update 1
-# proxyctl sub update             # refresh all
-# proxyctl node use direct
-# proxyctl sub remove 1
+proxyctl node test
+proxyctl node use '美国01 Hyper'  # hot-switches instantly via Clash API
+proxyctl node use --fastest
+proxyctl sub update --prune
+proxyctl tun enable               # container-level transparent proxy
 ```
 
-Restart the Docker container from the host after changes. 容器修改后请在宿主机执行 `docker restart proxyctl`。
-Use trusted HTTPS feeds only. URLs are saved in /etc/proxyctl/subscriptions.json (0600).
-Supports sing-box outbounds, common Clash proxies and plain/Base64 URI lists (SS, VMess, VLESS, Trojan, HY2, TUIC). Prefer native sing-box for advanced options. Unsupported entries may be skipped. Limits: 4 MiB, 1000 entries per source. Refresh is manual. Names must be unique within a feed. Select a different node before removing the active one.
-仅使用可信 HTTPS 订阅。推荐原生 sing-box JSON。高级参数可能无法转换，同源重名只保留一个。手动更新，当前节点消失时拒绝变更。编号可能变化，请以列表为准。
+Use trusted HTTPS feeds only. URLs are saved in `/etc/proxyctl/subscriptions.json` (`0600`).
+Supports sing-box outbounds, common Clash proxies and plain/Base64 URI lists (SS, VMess, VLESS, Trojan, HY2, TUIC). UTF-8 / Chinese & Emoji node names are supported for both subscriptions and manual `node import`. Limits: 4 MiB, 1000 entries per source.

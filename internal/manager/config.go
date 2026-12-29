@@ -2,49 +2,226 @@ package manager
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strings"
+	"unicode"
 )
 
-const ConfigPath = "/etc/proxyctl/config.json"
-const CorePath = "/opt/proxyctl/current/sing-box"
-const Port = 7890
-const MaxConfigBytes = 4 << 20
+const (
+	ConfigPath     = "/etc/proxyctl/config.json"
+	CorePath       = "/opt/proxyctl/current/sing-box"
+	TunCorePath    = "/opt/proxyctl/current/sing-box-tun"
+	Port           = 7890
+	DefaultAPIAddr = "127.0.0.1:9090"
+	SelectorTag    = "proxy"
+	DirectTag      = "direct"
+	MaxConfigBytes = 4 << 20
+)
 
 type Outbound map[string]any
 
 type Config struct {
-	Log       map[string]any    `json:"log"`
-	Inbounds  []map[string]any  `json:"inbounds"`
-	Outbounds []Outbound        `json:"outbounds"`
-	Route     map[string]string `json:"route"`
+	Log          map[string]any   `json:"log"`
+	DNS          map[string]any   `json:"dns,omitempty"`
+	Inbounds     []map[string]any `json:"inbounds"`
+	Outbounds    []Outbound       `json:"outbounds"`
+	Route        map[string]any   `json:"route"`
+	Experimental map[string]any   `json:"experimental,omitempty"`
 }
 
-var validTag = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 var allowedTypes = map[string]bool{
 	"socks": true, "http": true, "shadowsocks": true, "vmess": true,
 	"vless": true, "trojan": true, "hysteria2": true, "tuic": true,
 }
 
+// ValidTag accepts readable UTF-8 node tags (including Chinese and Emoji) while
+// blocking control characters, URI/path separators, reserved tags and extreme lengths.
+func ValidTag(tag string) bool {
+	if tag == "" || len(tag) > 128 || strings.TrimSpace(tag) != tag {
+		return false
+	}
+	if tag == DirectTag || tag == SelectorTag {
+		return false
+	}
+	if strings.Contains(tag, "://") || strings.ContainsAny(tag, "/?#\\") {
+		return false
+	}
+	for _, r := range tag {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func randomSecret() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "proxyctl-fallback-secret"
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func validLoopbackAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return false
+	}
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
+}
+
+func resolveAPIAddr(existing string) string {
+	if env := strings.TrimSpace(os.Getenv("PROXYCTL_API_ADDR")); validLoopbackAddr(env) {
+		return env
+	}
+	if validLoopbackAddr(existing) {
+		return existing
+	}
+	return DefaultAPIAddr
+}
+
 func DefaultConfig() Config {
 	return Config{
 		Log: map[string]any{"level": "info"},
-		Inbounds: []map[string]any{{"type": "mixed", "tag": "mixed-in",
-			"listen": "127.0.0.1", "listen_port": Port, "set_system_proxy": false}},
-		Outbounds: []Outbound{{"type": "direct", "tag": "direct"}},
-		Route: map[string]string{"final": "direct"},
+		Inbounds: []map[string]any{{
+			"type": "mixed", "tag": "mixed-in",
+			"listen": "127.0.0.1", "listen_port": Port, "set_system_proxy": false,
+		}},
+		Outbounds: []Outbound{
+			{"type": DirectTag, "tag": DirectTag},
+			{"type": "selector", "tag": SelectorTag, "outbounds": []string{DirectTag}, "default": DirectTag},
+		},
+		Route: map[string]any{"final": SelectorTag},
 	}
+}
+
+func (c Config) selector() Outbound {
+	for _, n := range c.Outbounds {
+		if tag, _ := n["tag"].(string); tag == SelectorTag {
+			if typ, _ := n["type"].(string); typ == "selector" {
+				return n
+			}
+		}
+	}
+	return nil
+}
+
+// SelectedNode returns the active outbound tag (either from the managed selector
+// or migrated from legacy route.final).
+func (c Config) SelectedNode() string {
+	if sel := c.selector(); sel != nil {
+		if def, _ := sel["default"].(string); def != "" {
+			return def
+		}
+	}
+	if final, _ := c.Route["final"].(string); final != "" && final != SelectorTag {
+		return final
+	}
+	return DirectTag
+}
+
+// SetSelectedNode sets the selected node tag on the managed selector.
+func (c *Config) SetSelectedNode(tag string) {
+	if sel := c.selector(); sel != nil {
+		sel["default"] = tag
+		return
+	}
+	if c.Route == nil {
+		c.Route = map[string]any{}
+	}
+	c.Route["final"] = tag
+}
+
+// TunEnabled reports whether the managed TUN inbound is enabled.
+func (c Config) TunEnabled() bool {
+	for _, in := range c.Inbounds {
+		if typ, _ := in["type"].(string); typ == "tun" {
+			return true
+		}
+	}
+	return false
+}
+
+// SetTunEnabled toggles the managed TUN inbound marker (finalized by Normalize).
+func (c *Config) SetTunEnabled(enabled bool) {
+	filtered := make([]map[string]any, 0, len(c.Inbounds)+1)
+	for _, in := range c.Inbounds {
+		if typ, _ := in["type"].(string); typ == "tun" {
+			continue
+		}
+		filtered = append(filtered, in)
+	}
+	if enabled {
+		filtered = append(filtered, map[string]any{"type": "tun", "tag": "tun-in"})
+	}
+	c.Inbounds = filtered
+}
+
+func (c Config) clashAPI() map[string]any {
+	if c.Experimental == nil {
+		return nil
+	}
+	m, _ := c.Experimental["clash_api"].(map[string]any)
+	return m
+}
+
+func (c Config) APIAddr() string {
+	if api := c.clashAPI(); api != nil {
+		if addr, _ := api["external_controller"].(string); addr != "" {
+			return addr
+		}
+	}
+	return resolveAPIAddr("")
+}
+
+func (c Config) APISecret() string {
+	if api := c.clashAPI(); api != nil {
+		if sec, _ := api["secret"].(string); sec != "" {
+			return sec
+		}
+	}
+	return ""
+}
+
+// UserOutbounds returns direct plus all user-managed proxy nodes (excluding the internal selector).
+func (c Config) UserOutbounds() []Outbound {
+	out := make([]Outbound, 0, len(c.Outbounds))
+	for _, n := range c.Outbounds {
+		tag, _ := n["tag"].(string)
+		typ, _ := n["type"].(string)
+		if tag == SelectorTag && typ == "selector" {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func (c Config) HasNode(tag string) bool {
+	for _, n := range c.UserOutbounds() {
+		if t, _ := n["tag"].(string); t == tag {
+			return true
+		}
+	}
+	return false
 }
 
 func ReadLimited(r io.Reader) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, MaxConfigBytes+1))
-	if err != nil { return nil, err }
-	if len(b) > MaxConfigBytes { return nil, errors.New("configuration exceeds 4 MiB") }
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxConfigBytes {
+		return nil, errors.New("configuration exceeds 4 MiB")
+	}
 	return b, nil
 }
 
@@ -52,97 +229,227 @@ func decode(b []byte, v any) error {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	d.DisallowUnknownFields()
-	if err := d.Decode(v); err != nil { return err }
-	if d.Decode(new(any)) != io.EOF { return errors.New("unexpected trailing JSON") }
+	if err := d.Decode(v); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("unexpected trailing JSON")
+	}
 	return nil
 }
 
-// Rebuild managed fields so imports cannot create public listeners, routing rules,
-// privileged TUN interfaces or arbitrary experimental settings.
+// Normalize rebuilds managed fields (inbounds, selector, clash_api, optional TUN/DNS/route)
+// so imports cannot create public listeners or arbitrary experimental settings.
 func Normalize(c Config) (Config, error) {
-	result := DefaultConfig()
-	seen := map[string]bool{"direct": true}
+	selected := c.SelectedNode()
+	tun := c.TunEnabled()
+	existingAddr := ""
+	existingSecret := ""
+	if api := c.clashAPI(); api != nil {
+		existingAddr, _ = api["external_controller"].(string)
+		existingSecret, _ = api["secret"].(string)
+	}
+	if existingSecret == "" {
+		existingSecret = randomSecret()
+	}
+
+	result := Config{
+		Log: map[string]any{"level": "info"},
+		Inbounds: []map[string]any{{
+			"type": "mixed", "tag": "mixed-in",
+			"listen": "127.0.0.1", "listen_port": Port, "set_system_proxy": false,
+		}},
+		Outbounds: []Outbound{{"type": DirectTag, "tag": DirectTag}},
+		Route:     map[string]any{"final": SelectorTag},
+		Experimental: map[string]any{
+			"clash_api": map[string]any{
+				"external_controller": resolveAPIAddr(existingAddr),
+				"secret":              existingSecret,
+			},
+		},
+	}
+
+	seen := map[string]bool{DirectTag: true}
+	selectorTags := []string{DirectTag}
 	for _, n := range c.Outbounds {
 		tag, _ := n["tag"].(string)
 		typ, _ := n["type"].(string)
-		if tag == "direct" && typ == "direct" { continue }
-		if !validTag.MatchString(tag) || seen[tag] {
+		if tag == DirectTag && typ == DirectTag {
+			continue
+		}
+		if tag == SelectorTag && typ == "selector" {
+			continue
+		}
+		if !ValidTag(tag) || seen[tag] {
 			return Config{}, fmt.Errorf("invalid or duplicate node tag %q", tag)
 		}
-		if !allowedTypes[typ] { return Config{}, fmt.Errorf("unsupported outbound type %q", typ) }
+		if !allowedTypes[typ] {
+			return Config{}, fmt.Errorf("unsupported outbound type %q", typ)
+		}
 		server, _ := n["server"].(string)
-		if server == "" { return Config{}, fmt.Errorf("node %q requires server", tag) }
-		if _, ok := n["server_port"]; !ok { return Config{}, fmt.Errorf("node %q requires server_port", tag) }
+		if server == "" {
+			return Config{}, fmt.Errorf("node %q requires server", tag)
+		}
+		if _, ok := n["server_port"]; !ok {
+			return Config{}, fmt.Errorf("node %q requires server_port", tag)
+		}
 		seen[tag] = true
+		selectorTags = append(selectorTags, tag)
 		result.Outbounds = append(result.Outbounds, n)
 	}
-	final := c.Route["final"]
-	if !seen[final] { return Config{}, fmt.Errorf("unknown selected node %q", final) }
-	result.Route["final"] = final
+
+	if !seen[selected] {
+		return Config{}, fmt.Errorf("unknown selected node %q", selected)
+	}
+
+	result.Outbounds = append(result.Outbounds, Outbound{
+		"type":      "selector",
+		"tag":       SelectorTag,
+		"outbounds": selectorTags,
+		"default":   selected,
+	})
+
+	if tun {
+		result.Inbounds = append(result.Inbounds, map[string]any{
+			"type":           "tun",
+			"tag":            "tun-in",
+			"interface_name": "proxyctl0",
+			"address":        []string{"172.19.0.1/30"},
+			"auto_route":     true,
+			"strict_route":   true,
+			"stack":          "mixed",
+		})
+		result.DNS = map[string]any{
+			"servers": []map[string]any{
+				{
+					"type": "local",
+					"tag":  "dns-local",
+				},
+				{
+					"type":   "https",
+					"tag":    "dns-remote",
+					"server": "1.1.1.1",
+					"detour": SelectorTag,
+				},
+			},
+			"final": "dns-remote",
+		}
+		result.Route = map[string]any{
+			"auto_detect_interface":   true,
+			"default_domain_resolver": "dns-local",
+			"rules": []map[string]any{
+				{"action": "sniff"},
+				{"protocol": "dns", "action": "hijack-dns"},
+				{"ip_is_private": true, "outbound": DirectTag},
+			},
+			"final": SelectorTag,
+		}
+	}
+
 	return result, nil
 }
 
 func Load(path string) (Config, error) {
 	f, err := os.Open(path)
-	if err != nil { return Config{}, err }
+	if err != nil {
+		return Config{}, err
+	}
 	defer f.Close()
 	b, err := ReadLimited(f)
-	if err != nil { return Config{}, err }
+	if err != nil {
+		return Config{}, err
+	}
 	var c Config
-	if err := decode(b, &c); err != nil { return Config{}, errors.New("invalid managed configuration JSON") }
+	if err := decode(b, &c); err != nil {
+		return Config{}, errors.New("invalid managed configuration JSON")
+	}
 	return Normalize(c)
 }
 
-// Import accepts a single outbound, an array, or a native sing-box document
+// ParseNodes accepts a single outbound, an array, or a native sing-box document
 // containing outbounds. Only supported proxy outbounds are imported.
 func ParseNodes(b []byte) ([]Outbound, error) {
 	b = bytes.TrimSpace(b)
 	var nodes []Outbound
-	if len(b) == 0 { return nil, errors.New("empty import") }
+	if len(b) == 0 {
+		return nil, errors.New("empty import")
+	}
 	if b[0] == '[' {
-		if err := decode(b, &nodes); err != nil { return nil, errors.New("invalid outbound array") }
+		if err := decode(b, &nodes); err != nil {
+			return nil, errors.New("invalid outbound array")
+		}
 	} else {
 		var obj map[string]json.RawMessage
-		if err := decode(b, &obj); err != nil { return nil, errors.New("invalid JSON import") }
+		if err := decode(b, &obj); err != nil {
+			return nil, errors.New("invalid JSON import")
+		}
 		if raw, ok := obj["outbounds"]; ok {
-			if err := decode(raw, &nodes); err != nil { return nil, errors.New("invalid outbounds") }
+			if err := decode(raw, &nodes); err != nil {
+				return nil, errors.New("invalid outbounds")
+			}
 		} else {
 			var n Outbound
-			if err := decode(b, &n); err != nil { return nil, errors.New("invalid outbound") }
+			if err := decode(b, &n); err != nil {
+				return nil, errors.New("invalid outbound")
+			}
 			nodes = []Outbound{n}
 		}
 	}
 	var result []Outbound
 	for _, n := range nodes {
 		typ, _ := n["type"].(string)
-		if typ == "direct" || typ == "block" || typ == "selector" || typ == "urltest" || typ == "dns" { continue }
+		if typ == DirectTag || typ == "block" || typ == "selector" || typ == "urltest" || typ == "dns" {
+			continue
+		}
 		result = append(result, n)
 	}
-	if len(result) == 0 { return nil, errors.New("no proxy nodes found") }
+	if len(result) == 0 {
+		return nil, errors.New("no proxy nodes found")
+	}
 	c := DefaultConfig()
 	c.Outbounds = append(c.Outbounds, result...)
 	normalized, err := Normalize(c)
-	if err != nil { return nil, err }
-	return normalized.Outbounds[1:], nil
+	if err != nil {
+		return nil, err
+	}
+	user := normalized.UserOutbounds()
+	return user[1:], nil
 }
 
 func Encode(c Config) ([]byte, error) {
 	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return append(b, '\n'), nil
 }
 
 // Stage creates a private file on the same filesystem for atomic replacement.
 func Stage(path string, data []byte) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(path), ".proxyctl-*")
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	name := f.Name()
 	ok := false
-	defer func(){ f.Close(); if !ok { os.Remove(name) } }()
-	if err = f.Chmod(0600); err != nil { return "", err }
-	if _, err = f.Write(data); err != nil { return "", err }
-	if err = f.Sync(); err != nil { return "", err }
-	if err = f.Close(); err != nil { return "", err }
+	defer func() {
+		f.Close()
+		if !ok {
+			os.Remove(name)
+		}
+	}()
+	if err = f.Chmod(0600); err != nil {
+		return "", err
+	}
+	if _, err = f.Write(data); err != nil {
+		return "", err
+	}
+	if err = f.Sync(); err != nil {
+		return "", err
+	}
+	if err = f.Close(); err != nil {
+		return "", err
+	}
 	ok = true
 	return name, nil
 }

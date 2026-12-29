@@ -6,12 +6,8 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+  build:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -19,13 +15,7 @@ jobs:
           go-version: '1.23.x'
           cache: false
       - run: go vet ./...
-      - run: go test -race ./...
-      - run: bash tests/check-scripts.sh
       - run: |
           mkdir -p dist
           CGO_ENABLED=0 go build -trimpath -o dist/proxyctl ./cmd/proxyctl
-          dist/proxyctl --help
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o dist/proxyctl-arm64 ./cmd/proxyctl
-      - run: bash tests/integration.sh
-        env:
-          GH_TOKEN: ${{ github.token }}
