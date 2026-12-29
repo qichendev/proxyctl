@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+case "${1-}:${2-}" in
+    node:import|node:use|node:remove)
+        if [ "$(id -u)" = 0 ]; then
+            /opt/proxyctl/current/proxyctl "$@"
+            chown 10001:10001 /etc/proxyctl/config.json
+            exit 0
+        fi ;;
+esac
+exec /opt/proxyctl/current/proxyctl "$@"
