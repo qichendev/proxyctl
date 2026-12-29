@@ -1,6 +1,6 @@
 FROM golang:1.25-bookworm AS build
 WORKDIR /src
-COPY go.mod VERSION ./
+COPY go.mod go.sum VERSION ./
 COPY cmd ./cmd
 COPY internal ./internal
 COPY assets ./assets

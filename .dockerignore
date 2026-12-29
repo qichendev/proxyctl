@@ -9,3 +9,5 @@
 !assets/**
 !docker/
 !docker/proxyctl
+
+!go.sum
