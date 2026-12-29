@@ -2,7 +2,7 @@
 
 面向 Linux 服务器的轻量级、纯 CLI sing-box 代理管理工具。
 
-**v0.1.0 MVP。** 安装前请确认 [Releases](https://github.com/qichendev/proxyctl/releases) 已发布正式版本。
+**v0.1.1 MVP。** 安装前请确认 [Releases](https://github.com/qichendev/proxyctl/releases) 已发布正式版本。
 
 ## 特性
 
@@ -29,7 +29,7 @@ sudo bash install.sh
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash
 ```
 
-安装使用固定的上游 SHA-256 校验值，无需 GitHub API Token。安装默认不启动服务，也不设置开机自启，需显式操作。依赖 Bash、curl、CA 证书、tar、sha256sum、flock、systemd。
+安装会显示分阶段进度；交互式终端显示 curl 实时下载百分比、速度和剩余时间，重定向输出为普通文本。支持 `--quiet` 隐藏常规提示但保留错误。安装使用固定的上游 SHA-256 校验值，无需 GitHub API Token。安装默认不启动服务，也不设置开机自启，需显式操作。依赖 Bash、curl、CA 证书、tar、sha256sum、flock、systemd。
 
 ## 使用
 
@@ -69,6 +69,14 @@ sudo proxyctl rollback
 sudo proxyctl uninstall
 sudo proxyctl uninstall --purge
 ```
+
+从 v0.1.0 更新时，使用最新的安装脚本即可立即看到进度（旧 CLI 内置更新脚本仍使用旧版输出方式）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash -s -- --update
+```
+
+自动化可使用 `sudo proxyctl update --quiet` 或 `sudo proxyctl uninstall --purge --quiet`。
 
 CLI 损坏时：
 

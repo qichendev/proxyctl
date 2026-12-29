@@ -2,7 +2,7 @@
 
 A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 
-**v0.1.0 (MVP).** Check the [releases page](https://github.com/qichendev/proxyctl/releases) for a published stable release before installing.
+**v0.1.1 (MVP).** Check the [releases page](https://github.com/qichendev/proxyctl/releases) for a published stable release before installing.
 
 [中文说明](README_zh-CN.md) · [Architecture and roadmap](docs/architecture.md)
 
@@ -29,7 +29,7 @@ Or use the convenience command:
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash
 ```
 
-Use `--version v0.1.0` for a specific published release. Installation verifies SHA-256 checksums, refuses to overwrite unmanaged files, and leaves the service stopped and disabled. A usable installation requires access to GitHub and upstream releases. No subscription URLs or credentials are sent to any conversion service.
+Use `--version v0.1.1` for a specific published release. Installation shows numbered stages and curl’s live transfer meter (percentage, speed and ETA) in interactive terminals. Redirected output uses plain stage logs; pass `--quiet` to suppress normal messages while retaining errors. Installation verifies SHA-256 checksums, refuses to overwrite unmanaged files, and leaves the service stopped and disabled. A usable installation requires access to GitHub and upstream releases. No subscription URLs or credentials are sent to any conversion service.
 
 ## Quick start
 
@@ -74,9 +74,9 @@ Use trusted node files only. Protect source files containing credentials. Node l
 | `sudo proxyctl node remove TAG` | Remove an inactive node |
 | `proxyctl env [--unset]` | Print shell exports / unsets |
 | `proxyctl exec -- COMMAND ...` | Run an application with proxy env |
-| `sudo proxyctl update [--version vX.Y.Z]` | Update CLI and pinned core together |
-| `sudo proxyctl rollback` | Switch back to previous installed version |
-| `sudo proxyctl uninstall [--purge]` | Remove software; optionally remove config |
+| `sudo proxyctl update [--version vX.Y.Z] [--quiet]` | Update CLI and pinned core together |
+| `sudo proxyctl rollback [--quiet]` | Switch back to previous installed version |
+| `sudo proxyctl uninstall [--purge] [--quiet]` | Remove software; optionally remove config |
 
 ```bash
 eval "$(proxyctl env)"
@@ -96,6 +96,14 @@ sudo proxyctl uninstall
 # Or remove managed credentials/config as well:
 sudo proxyctl uninstall --purge
 ```
+
+Upgrade from v0.1.0 using the current bootstrap to see progress immediately (the previously installed v0.1.0 updater still uses its original quiet output):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash -s -- --update
+```
+
+For automation use `--quiet`, for example `sudo proxyctl update --quiet` or `sudo proxyctl uninstall --purge --quiet`. Errors and exit codes are retained.
 
 The independent recovery scripts are usable even if the CLI binary cannot run:
 

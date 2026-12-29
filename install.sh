@@ -5,8 +5,19 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 readonly REPO=qichendev/proxyctl
 readonly BASE=/opt/proxyctl ETC=/etc/proxyctl UNIT=/etc/systemd/system/proxyctl.service LINK=/usr/local/bin/proxyctl
-die(){ printf 'proxyctl: %s\n' "$*" >&2; exit 1; }
-usage(){ echo 'Usage: install.sh [--version vX.Y.Z] [--update | --rollback]'; }
+quiet=false
+phase='argument parsing'
+step=0
+total=8
+note(){ if ! $quiet; then printf '%s\n' "$*" >&2; fi; }
+stage(){
+    phase=$*
+    step=$((step+1))
+    note "[$step/$total] $phase"
+}
+die(){ printf 'proxyctl: %s: %s\n' "$phase" "$*" >&2; exit 1; }
+trap 'rc=$?; printf "proxyctl: %s failed (exit %d)\n" "$phase" "$rc" >&2; exit "$rc"' ERR
+usage(){ echo 'Usage: install.sh [--version vX.Y.Z] [--update | --rollback] [--quiet]'; }
 action=install
 version=
 while (($#)); do
@@ -14,11 +25,14 @@ while (($#)); do
         --version) (($# >= 2)) || die 'missing version'; version=$2; shift ;;
         --update) [[ $action == install ]] || die 'conflicting actions'; action=update ;;
         --rollback) [[ $action == install ]] || die 'conflicting actions'; action=rollback ;;
+        --quiet) quiet=true ;;
         --help|-h) usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
     shift
 done
+[[ $action != rollback ]] || total=3
+stage 'Checking system, dependencies and installation ownership'
 [[ $EUID == 0 ]] || die 'run with sudo'
 [[ -z $version || $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'expected stable version vX.Y.Z'
 [[ $action != rollback || -z $version ]] || die '--rollback does not accept a version'
@@ -31,6 +45,7 @@ case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) die 'unsup
 for cmd in curl tar sha256sum flock systemctl install readlink; do
     command -v "$cmd" >/dev/null || die "missing prerequisite: $cmd"
 done
+note "  OS: Ubuntu $VERSION_ID · Architecture: $arch · Dependencies OK"
 install -d -m 0700 /run/proxyctl
 exec 9>/run/proxyctl/operation.lock
 flock -n 9 || die 'another proxyctl operation is running'
@@ -53,6 +68,11 @@ if [[ $action != install && -z $old ]]; then die 'proxyctl is not installed'; fi
 if [[ -n $old && ( ! -f $ETC/config.json || ! -f $UNIT || ! -L $LINK ) ]]; then die 'existing installation is incomplete'; fi
 was_active=false
 if systemctl is-active --quiet proxyctl.service; then was_active=true; fi
+if [[ -n $old ]]; then
+    note "  Current version: ${old#versions/}; service active: $was_active"
+else
+    note '  No existing installation found'
+fi
 # Use atomic symlink replacement inside the managed directory.
 switch_link(){
     local name=$1 target=$2
@@ -69,45 +89,68 @@ healthy(){
 }
 activate(){
     local target=$1
+    note "  Validating candidate ${target#versions/}"
     "$BASE/$target/sing-box" check -c "$ETC/config.json" >/dev/null 2>&1 || die 'candidate core rejected configuration'
+    note '  Switching active version'
     switch_link current "$target"
     if $was_active; then
-        if ! systemctl restart proxyctl.service || ! healthy; then
+        note '  Restarting sing-box and checking listener health'
+        if ! systemctl --quiet restart proxyctl.service || ! healthy; then
             echo 'Candidate failed, restoring previous version...' >&2
             switch_link current "$old"
             systemctl reset-failed proxyctl.service >/dev/null 2>&1 || true
-            systemctl restart proxyctl.service && healthy || die 'rollback failed; inspect journalctl -u proxyctl.service'
+            systemctl --quiet restart proxyctl.service && healthy || die 'rollback failed; inspect journalctl -u proxyctl.service'
             die 'update failed; previous version restored'
         fi
+        note '  Health check passed'
+    else
+        note '  Service was stopped; leaving it stopped'
     fi
     if [[ -n $old && $target != "$old" ]]; then switch_link previous "$old"; fi
 }
 if [[ $action == rollback ]]; then
+    stage 'Locating previous installed version'
     target=$(readlink "$BASE/previous" 2>/dev/null || true)
     [[ $target =~ ^versions/v[0-9]+\.[0-9]+\.[0-9]+$ && -x $BASE/$target/sing-box && -x $BASE/$target/proxyctl ]] || die 'no previous version'
+    stage 'Activating previous version'
     activate "$target"
-    echo "Rolled back to ${target#versions/}"
+    note "Rollback complete: ${target#versions/}"
     exit 0
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 download(){
-    curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$1" -o "$2"
+    local url=$1 destination=$2 mode=${3:-}
+    local meter=(--silent)
+    # Use curl's real byte/speed/ETA meter only on a terminal. Redirected logs
+    # retain readable stage lines (no carriage-return animation).
+    if ! $quiet && [[ -t 2 && $mode == large && ${TERM:-} != dumb ]]; then
+        meter=()
+    fi
+    curl --disable --fail "${meter[@]}" --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
+    if [[ $mode == large ]]; then note "  Download complete: $(stat -c %s "$destination") bytes"; fi
 }
+stage 'Resolving target version'
 if [[ -z $version ]]; then
+    note '  Checking the latest stable GitHub release'
     latest=$(curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest")
     version=${latest##*/}
     [[ $latest == "https://github.com/$REPO/releases/tag/$version" && $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'no stable release found'
 fi
 target="versions/$version"
-if [[ $old == "$target" ]]; then echo "Already installed: $version"; exit 0; fi
+note "  Target version: $version"
+if [[ $old == "$target" ]]; then note "Already installed: $version (nothing to do)"; exit 0; fi
+stage 'Downloading proxyctl package and checksums'
 package="proxyctl_linux_${arch}.tar.gz"
 url="https://github.com/$REPO/releases/download/$version"
-download "$url/$package" "$tmp/$package"
+note "  Downloading $package"
+download "$url/$package" "$tmp/$package" large
 download "$url/checksums.txt" "$tmp/checksums.txt"
+stage 'Verifying SHA-256 and extracting proxyctl package'
 expected=$(awk -v file="$package" '$2==file {print $1}' "$tmp/checksums.txt")
 [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed release checksum'
-printf '%s  %s\n' "$expected" "$tmp/$package" | sha256sum -c -
+printf '%s  %s\n' "$expected" "$tmp/$package" | sha256sum -c --status - || die 'proxyctl package SHA-256 mismatch'
+note '  Package SHA-256 verified'
 mkdir "$tmp/stage"
 # Extract only exact expected members as ordinary files (no archive paths or links).
 for f in proxyctl install.sh uninstall.sh core-version core-checksums.txt config.json proxyctl.service; do
@@ -121,39 +164,52 @@ chmod 0755 "$tmp/stage/proxyctl"
 core=$(cat "$tmp/stage/core-version")
 [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid pinned core version'
 corefile="sing-box-$core-linux-$arch.tar.gz"
+stage "Downloading and verifying sing-box $core"
+note "  Downloading $corefile"
 # Pin the upstream asset SHA-256 in the verified proxyctl release package.
 # The installer does not need an unauthenticated GitHub REST API request.
 digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
 [[ $digest =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed pinned upstream checksum'
-download "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile"
-printf '%s  %s\n' "$digest" "$tmp/$corefile" | sha256sum -c -
+download "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile" large
+printf '%s  %s\n' "$digest" "$tmp/$corefile" | sha256sum -c --status - || die 'sing-box SHA-256 mismatch'
+note '  sing-box SHA-256 verified'
 tar -xOzf "$tmp/$corefile" "sing-box-$core-linux-$arch/sing-box" > "$tmp/stage/sing-box"
 chmod 0755 "$tmp/stage/sing-box"
 # Verify before changing the machine; reused config after ordinary uninstall is preserved.
+stage 'Validating sing-box configuration and compatibility'
 cfg="$tmp/stage/config.json"
-if [[ -f $ETC/config.json ]]; then cfg="$ETC/config.json"; fi
+if [[ -f $ETC/config.json ]]; then
+    cfg="$ETC/config.json"
+    note '  Existing configuration detected; preserving it'
+else
+    note '  Validating default configuration'
+fi
 "$tmp/stage/sing-box" check -c "$cfg" >/dev/null 2>&1 || die 'candidate core rejected configuration'
 # Refuse unsupported unit changes before mutating installation paths.
 if [[ -n $old ]]; then
     cmp -s "$tmp/stage/proxyctl.service" "$UNIT" || die 'service unit changed; manual migration required'
 fi
+note '  Configuration and compatibility checks passed'
 # Each version is immutable, including retained previous versions.
+stage 'Installing versioned program files'
 install -d -m 0755 "$BASE" "$BASE/versions"
 touch "$BASE/.managed"
 if [[ -e $BASE/$target ]]; then
+    note '  Verifying previously installed version files'
     [[ -d $BASE/$target && ! -L $BASE/$target && -x $BASE/$target/proxyctl && -x $BASE/$target/sing-box ]] || die 'version directory conflict'
     for f in proxyctl sing-box install.sh uninstall.sh core-version core-checksums.txt; do
         [[ ! -L $BASE/$target/$f ]] && cmp -s "$tmp/stage/$f" "$BASE/$target/$f" || die "retained version differs from verified release: $f"
     done
 else
-    stage=$(mktemp -d "$BASE/versions/.stage.XXXXXX")
-    chmod 0755 "$stage"
-    install -m 0755 "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$stage/"
-    install -m 0644 "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$tmp/stage/core-checksums.txt" "$stage/"
-    if [[ -f $tmp/stage/LICENSE ]]; then install -m 0644 "$tmp/stage/LICENSE" "$stage/"; fi
-    mv -T "$stage" "$BASE/$target"
+    install_stage=$(mktemp -d "$BASE/versions/.stage.XXXXXX")
+    chmod 0755 "$install_stage"
+    install -m 0755 "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$install_stage/"
+    install -m 0644 "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$tmp/stage/core-checksums.txt" "$install_stage/"
+    if [[ -f $tmp/stage/LICENSE ]]; then install -m 0644 "$tmp/stage/LICENSE" "$install_stage/"; fi
+    mv -T "$install_stage" "$BASE/$target"
 fi
 if [[ -z $old ]]; then
+    stage 'Initializing configuration and registering systemd service'
     # Fresh installation, intentionally stopped and not enabled.
     install -d -m 0700 "$ETC"
     touch "$ETC/.managed"
@@ -161,9 +217,25 @@ if [[ -z $old ]]; then
     install -m 0644 "$tmp/stage/proxyctl.service" "$UNIT"
     switch_link current "$target"
     ln -sfn "$BASE/current/proxyctl" "$LINK"
-    systemctl daemon-reload
-    echo "Installed $version (service stopped). Import/select a node before sudo proxyctl start."
+    systemctl --quiet daemon-reload
+    note '  systemd service registered (stopped, disabled)'
 else
+    stage 'Activating version and checking service'
     activate "$target"
-    echo "Installed $version"
 fi
+note ''
+if [[ -n $old ]]; then
+    note "Update complete: proxyctl $version (sing-box $core)"
+else
+    note "Installation complete: proxyctl $version (sing-box $core)"
+fi
+note "  Executable: $LINK"
+note "  Config:     $ETC/config.json"
+note '  Listener:   127.0.0.1:7890 (HTTP/SOCKS5)'
+if $was_active; then
+    note '  Service:    running'
+else
+    note '  Service:    stopped'
+    note '  Next: import/select a node, then sudo proxyctl start'
+fi
+note '  Help:       proxyctl --help'

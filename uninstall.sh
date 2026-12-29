@@ -4,15 +4,28 @@ set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 readonly BASE=/opt/proxyctl ETC=/etc/proxyctl UNIT=/etc/systemd/system/proxyctl.service LINK=/usr/local/bin/proxyctl
-die(){ printf 'proxyctl: %s\n' "$*" >&2; exit 1; }
+quiet=false
+phase='argument parsing'
+step=0
+note(){ if ! $quiet; then printf '%s\n' "$*" >&2; fi; }
+stage(){
+    phase=$*
+    step=$((step+1))
+    note "[$step/4] $phase"
+}
+die(){ printf 'proxyctl: %s: %s\n' "$phase" "$*" >&2; exit 1; }
+trap 'rc=$?; printf "proxyctl: %s failed (exit %d)\n" "$phase" "$rc" >&2; exit "$rc"' ERR
 purge=false
-case "${1:-}" in
-    --purge) purge=true; shift ;;
-    --help|-h) echo 'Usage: uninstall.sh [--purge]'; exit 0 ;;
-    '') ;;
-    *) die 'unknown argument' ;;
-esac
-(($# == 0)) || die 'unknown argument'
+while (($#)); do
+    case "$1" in
+        --purge) purge=true ;;
+        --quiet) quiet=true ;;
+        --help|-h) echo 'Usage: uninstall.sh [--purge] [--quiet]'; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+    shift
+done
+stage 'Checking privileges and installation ownership'
 [[ $EUID == 0 ]] || die 'run with sudo'
 [[ -d /run/systemd/system ]] || die 'running systemd required'
 install -d -m 0700 /run/proxyctl
@@ -30,15 +43,26 @@ fi
 if [[ -e $LINK || -L $LINK ]]; then
     [[ -L $LINK && $(readlink "$LINK") == "$BASE/current/proxyctl" ]] || die "unmanaged $LINK"
 fi
+stage 'Stopping and disabling the managed systemd service'
 # Do not operate on a similarly named unit installed somewhere else.
 if [[ -f $UNIT ]]; then
-    systemctl stop proxyctl.service
-    systemctl disable proxyctl.service
+    systemctl --quiet stop proxyctl.service
+    systemctl --quiet disable proxyctl.service
     rm -f -- "$UNIT"
-    systemctl daemon-reload
+    systemctl --quiet daemon-reload
+    note '  Service stopped and unit removed'
+else
+    note '  No managed service found'
 fi
+stage 'Removing proxyctl executable and managed core versions'
 if [[ -L $LINK ]]; then rm -- "$LINK"; fi
 if [[ -f $BASE/.managed ]]; then rm -rf -- "$BASE"; fi
-if $purge && [[ -f $ETC/.managed ]]; then rm -rf -- "$ETC"; fi
-if $purge; then echo 'Uninstalled; managed configuration removed.'
-else echo 'Uninstalled; managed configuration retained in /etc/proxyctl.'; fi
+note '  Program files removed or already absent'
+stage 'Handling saved configuration'
+if $purge; then
+    if [[ -f $ETC/.managed ]]; then rm -rf -- "$ETC"; fi
+    note '  Managed configuration removed or already absent'
+else
+    note "  Managed configuration retained, if present: $ETC"
+fi
+note 'Uninstall complete.'

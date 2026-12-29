@@ -1,7 +1,7 @@
 name: Release lifecycle validation
 on:
   push:
-    branches: ['feat/v0.1.0-cli']
+    branches: ['release-validation/**']
   workflow_dispatch:
 permissions:
   contents: read
