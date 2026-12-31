@@ -16,8 +16,6 @@ import (
 	"github.com/qichendev/proxyctl/internal/manager"
 )
 
-const sourcePath = "/etc/proxyctl/subscriptions.json"
-
 type source struct {
 	ID        int
 	Name, URL string
@@ -27,7 +25,7 @@ type sources []source
 
 func readSources() (sources, error) {
 	var s sources
-	b, e := os.ReadFile(sourcePath)
+	b, e := os.ReadFile(manager.SourcePath())
 	if os.IsNotExist(e) {
 		return s, nil
 	}
@@ -42,12 +40,13 @@ func writeSources(s sources) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := manager.Stage(sourcePath, next)
+	sp := manager.SourcePath()
+	tmp, err := manager.Stage(sp, next)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp)
-	return os.Rename(tmp, sourcePath)
+	return os.Rename(tmp, sp)
 }
 
 func (s sources) names() map[string]string {
@@ -181,7 +180,7 @@ func valid(nodes []manager.Outbound) bool {
 	if e != nil {
 		return false
 	}
-	tmp, e := manager.Stage(manager.ConfigPath, b)
+	tmp, e := manager.Stage(manager.ConfigPath(), b)
 	if e != nil {
 		return false
 	}
@@ -245,6 +244,9 @@ func subscription(a []string) error {
 	if !manager.CanManage() {
 		return errors.New("use sudo or the image user")
 	}
+	if err := manager.EnsureUserFiles(); err != nil {
+		return err
+	}
 	unlock, e := manager.Lock()
 	if e != nil {
 		return e
@@ -254,7 +256,7 @@ func subscription(a []string) error {
 	if e != nil {
 		return e
 	}
-	c, e := manager.Load(manager.ConfigPath)
+	c, e := manager.Load(manager.ConfigPath())
 	if e != nil {
 		return e
 	}
@@ -373,21 +375,22 @@ func subscription(a []string) error {
 		return errors.New("configuration too large")
 	}
 	next, _ := json.Marshal(keep)
-	backup, e := manager.Stage(sourcePath, old)
+	sp := manager.SourcePath()
+	backup, e := manager.Stage(sp, old)
 	if e != nil {
 		return e
 	}
 	defer os.Remove(backup)
-	tmp, e := manager.Stage(sourcePath, next)
+	tmp, e := manager.Stage(sp, next)
 	if e != nil {
 		return e
 	}
 	defer os.Remove(tmp)
-	if e = os.Rename(tmp, sourcePath); e != nil {
+	if e = os.Rename(tmp, sp); e != nil {
 		return e
 	}
-	if e = manager.Apply(manager.ConfigPath, c); e != nil {
-		return errors.Join(e, os.Rename(backup, sourcePath))
+	if e = manager.Apply(manager.ConfigPath(), c); e != nil {
+		return errors.Join(e, os.Rename(backup, sp))
 	}
 	if doPrune {
 		pruned, err := pruneNodesLocked(c, keep, manager.DefaultTestURL, 5000)
@@ -397,7 +400,7 @@ func subscription(a []string) error {
 			fmt.Fprintf(os.Stderr, "Pruned %d unreachable nodes\n", pruned)
 		}
 	}
-	if manager.Runtime == "docker" && !manager.DockerManaged() {
+	if manager.IsDockerRuntime() && !manager.DockerManaged() {
 		fmt.Println("Subscriptions saved. Restart the container to apply changes.")
 	} else {
 		fmt.Println("Subscriptions applied")

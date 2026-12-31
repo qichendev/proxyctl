@@ -11,14 +11,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 )
 
 const (
-	ConfigPath     = "/etc/proxyctl/config.json"
-	CorePath       = "/opt/proxyctl/current/sing-box"
-	TunCorePath    = "/opt/proxyctl/current/sing-box-tun"
 	Port           = 7890
 	DefaultAPIAddr = "127.0.0.1:9090"
 	SelectorTag    = "proxy"
@@ -310,15 +308,19 @@ func Normalize(c Config) (Config, error) {
 	})
 
 	if tun {
-		result.Inbounds = append(result.Inbounds, map[string]any{
-			"type":           "tun",
-			"tag":            "tun-in",
-			"interface_name": "proxyctl0",
-			"address":        []string{"172.19.0.1/30"},
-			"auto_route":     true,
-			"strict_route":   true,
-			"stack":          "mixed",
-		})
+		tunInbound := map[string]any{
+			"type":         "tun",
+			"tag":          "tun-in",
+			"address":      []string{"172.19.0.1/30"},
+			"auto_route":   true,
+			"strict_route": true,
+			"stack":        "mixed",
+		}
+		// macOS requires utun[0-9]* interface names (or omitted for kernel auto-assignment).
+		if runtime.GOOS != "darwin" {
+			tunInbound["interface_name"] = "proxyctl0"
+		}
+		result.Inbounds = append(result.Inbounds, tunInbound)
 		result.DNS = map[string]any{
 			"servers": []map[string]any{
 				{
@@ -426,6 +428,9 @@ func Encode(c Config) ([]byte, error) {
 
 // Stage creates a private file on the same filesystem for atomic replacement.
 func Stage(path string, data []byte) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return "", err
+	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".proxyctl-*")
 	if err != nil {
 		return "", err

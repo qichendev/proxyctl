@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Independent recovery path: no working proxyctl or sing-box binary required.
+# Supports Linux (systemd, requires sudo) and macOS (user mode, no sudo).
 set -Eeuo pipefail
 umask 077
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-readonly BASE=/opt/proxyctl ETC=/etc/proxyctl UNIT=/etc/systemd/system/proxyctl.service LINK=/usr/local/bin/proxyctl
 quiet=false
 phase='argument parsing'
 step=0
@@ -25,6 +24,45 @@ while (($#)); do
     esac
     shift
 done
+
+if [[ $(uname -s) == Darwin ]]; then
+    stage 'Checking macOS user installation'
+    [[ $EUID != 0 ]] || die 'macOS uninstalls in user space; run without sudo'
+    BASE="${PROXYCTL_HOME:-$HOME/Library/Application Support/proxyctl}"
+    LINK="$HOME/.local/bin/proxyctl"
+    PLIST="$HOME/Library/LaunchAgents/dev.qichen.proxyctl.plist"
+
+    stage 'Stopping service and disabling login autostart'
+    if [[ -x "$BASE/current/proxyctl" ]]; then
+        "$BASE/current/proxyctl" stop >/dev/null 2>&1 || true
+        "$BASE/current/proxyctl" disable >/dev/null 2>&1 || true
+    fi
+    if [[ -f "$PLIST" ]]; then
+        /bin/launchctl bootout "gui/$(id -u)/dev.qichen.proxyctl" >/dev/null 2>&1 || true
+        rm -f -- "$PLIST"
+    fi
+    note '  Service stopped and LaunchAgent removed'
+
+    stage 'Removing proxyctl executable and managed core versions'
+    if [[ -L "$LINK" ]]; then rm -f -- "$LINK"; fi
+    rm -f -- "$BASE/current" "$BASE/previous" "$BASE/.managed" "$BASE/.control.json" "$BASE/.serve.pid" "$BASE/.operation.lock"
+    rm -rf -- "$BASE/versions"
+    note '  Program files removed or already absent'
+
+    stage 'Handling saved configuration'
+    if $purge; then
+        rm -rf -- "$BASE"
+        note '  Managed configuration removed or already absent'
+    else
+        note "  Managed configuration retained, if present: $BASE"
+    fi
+    note 'Uninstall complete.'
+    exit 0
+fi
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+readonly BASE=/opt/proxyctl ETC=/etc/proxyctl UNIT=/etc/systemd/system/proxyctl.service LINK=/usr/local/bin/proxyctl
+
 stage 'Checking privileges and installation ownership'
 [[ $EUID == 0 ]] || die 'run with sudo'
 [[ -d /run/systemd/system ]] || die 'running systemd required'

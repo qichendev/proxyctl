@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Self-contained installer; also included in each version's release archive.
+# Self-contained installer for Linux (Ubuntu 22.04/24.04 systemd) and macOS (user-level, no sudo).
 set -Eeuo pipefail
 umask 077
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 readonly REPO=qichendev/proxyctl
-readonly BASE=/opt/proxyctl ETC=/etc/proxyctl UNIT=/etc/systemd/system/proxyctl.service LINK=/usr/local/bin/proxyctl
 quiet=false
 phase='argument parsing'
 step=0
@@ -18,6 +16,7 @@ stage(){
 die(){ printf 'proxyctl: %s: %s\n' "$phase" "$*" >&2; exit 1; }
 trap 'rc=$?; printf "proxyctl: %s failed (exit %d)\n" "$phase" "$rc" >&2; exit "$rc"' ERR
 usage(){ echo 'Usage: install.sh [--version vX.Y.Z] [--update | --rollback] [--quiet]'; }
+
 action=install
 version=
 while (($#)); do
@@ -32,11 +31,226 @@ while (($#)); do
     shift
 done
 [[ $action != rollback ]] || total=3
-stage 'Checking system, dependencies and installation ownership'
-[[ $EUID == 0 ]] || die 'run with sudo'
 [[ -z $version || $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'expected stable version vX.Y.Z'
 [[ $action != rollback || -z $version ]] || die '--rollback does not accept a version'
-[[ $(uname -s) == Linux && -r /etc/os-release ]] || die 'Linux required'
+
+OS_NAME=$(uname -s)
+
+# ==============================================================================
+# macOS (Darwin): User-level installation (no sudo required)
+# ==============================================================================
+if [[ $OS_NAME == Darwin ]]; then
+    stage 'Checking macOS environment and dependencies'
+    [[ $EUID != 0 ]] || die 'macOS installs in user space; run without sudo'
+    case "$(uname -m)" in
+        x86_64) arch=amd64 ;;
+        arm64)  arch=arm64 ;;
+        *) die 'unsupported CPU architecture' ;;
+    esac
+    for cmd in curl tar shasum awk cmp ln mv mktemp; do
+        command -v "$cmd" >/dev/null || die "missing prerequisite: $cmd"
+    done
+    BASE="${PROXYCTL_HOME:-$HOME/Library/Application Support/proxyctl}"
+    ETC="$BASE"
+    LINK="$HOME/.local/bin/proxyctl"
+    note "  OS: macOS ($(sw_vers -productVersion 2>/dev/null || echo Darwin)) · Architecture: $arch · User mode (no sudo)"
+
+    mkdir -p "$BASE"
+    chmod 700 "$BASE"
+    LOCKDIR="$BASE/.install.lock"
+    mkdir "$LOCKDIR" 2>/dev/null || die 'another proxyctl operation is running'
+    tmp=''
+    cleanup_darwin(){
+        if [[ -n ${tmp:-} && -d $tmp ]]; then rm -rf -- "$tmp"; fi
+        rmdir "$LOCKDIR" 2>/dev/null || true
+    }
+    trap cleanup_darwin EXIT
+
+    old=$(readlink "$BASE/current" 2>/dev/null || true)
+    [[ -z $old || $old =~ ^versions/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid current version link'
+    [[ -z $old || -x "$BASE/$old/proxyctl" ]] || die 'current version is incomplete'
+    if [[ $action != install && -z $old ]]; then die 'proxyctl is not installed'; fi
+
+    was_active=false
+    if [[ -n $old ]] && "$BASE/$old/proxyctl" status --json 2>/dev/null | grep -q '"service":"active"'; then
+        was_active=true
+    fi
+    if [[ -n $old ]]; then
+        note "  Current version: ${old#versions/}; service active: $was_active"
+    else
+        note '  No existing installation found'
+    fi
+
+    switch_link_darwin(){
+        local name=$1 target=$2
+        ln -sfh "$target" "$BASE/$name"
+    }
+
+    activate_darwin(){
+        local target=$1
+        note "  Validating candidate ${target#versions/}"
+        "$BASE/$target/sing-box" check -c "$ETC/config.json" >/dev/null 2>&1 || die 'candidate core rejected configuration'
+        note '  Switching active version'
+        switch_link_darwin current "$target"
+        if $was_active; then
+            note '  Restarting proxyctl service'
+            if ! "$BASE/current/proxyctl" restart >/dev/null; then
+                echo 'Candidate failed, restoring previous version...' >&2
+                switch_link_darwin current "$old"
+                "$BASE/current/proxyctl" restart >/dev/null || die 'rollback failed; inspect proxyctl logs'
+                die 'update failed; previous version restored'
+            fi
+            note '  Health check passed'
+        else
+            note '  Service was stopped; leaving it stopped'
+        fi
+        if [[ -n $old && $target != "$old" ]]; then switch_link_darwin previous "$old"; fi
+    }
+
+    if [[ $action == rollback ]]; then
+        stage 'Locating previous installed version'
+        target=$(readlink "$BASE/previous" 2>/dev/null || true)
+        [[ $target =~ ^versions/v[0-9]+\.[0-9]+\.[0-9]+$ && -x "$BASE/$target/sing-box" && -x "$BASE/$target/proxyctl" ]] || die 'no previous version'
+        stage 'Activating previous version'
+        activate_darwin "$target"
+        note "Rollback complete: ${target#versions/}"
+        exit 0
+    fi
+
+    tmp=$(mktemp -d)
+    download_darwin(){
+        local url=$1 destination=$2 mode=${3:-}
+        local meter=(--silent)
+        if ! $quiet && [[ -t 2 && $mode == large && ${TERM:-} != dumb ]]; then
+            meter=()
+        fi
+        curl --disable --fail "${meter[@]}" --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
+        if [[ $mode == large ]]; then note "  Download complete: $(stat -f %z "$destination") bytes"; fi
+    }
+
+    stage 'Resolving target version'
+    if [[ -z $version ]]; then
+        note '  Checking the latest stable GitHub release'
+        latest=$(curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest")
+        version=${latest##*/}
+        [[ $latest == "https://github.com/$REPO/releases/tag/$version" && $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'no stable release found'
+    fi
+    target="versions/$version"
+    note "  Target version: $version"
+    if [[ $old == "$target" ]]; then note "Already installed: $version (nothing to do)"; exit 0; fi
+
+    stage 'Downloading proxyctl package and checksums'
+    package="proxyctl_darwin_${arch}.tar.gz"
+    url="https://github.com/$REPO/releases/download/$version"
+    note "  Downloading $package"
+    download_darwin "$url/$package" "$tmp/$package" large
+    download_darwin "$url/checksums.txt" "$tmp/checksums.txt"
+
+    stage 'Verifying SHA-256 and extracting proxyctl package'
+    expected=$(awk -v file="$package" '$2==file {print $1}' "$tmp/checksums.txt")
+    [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed release checksum'
+    actual=$(shasum -a 256 "$tmp/$package" | awk '{print $1}')
+    [[ $actual == "$expected" ]] || die 'proxyctl package SHA-256 mismatch'
+    note '  Package SHA-256 verified'
+
+    mkdir "$tmp/stage"
+    for f in proxyctl install.sh uninstall.sh core-version core-checksums.txt config.json; do
+        tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
+        [[ -s "$tmp/stage/$f" ]] || die "missing package member: $f"
+    done
+    if tar -tzf "$tmp/$package" LICENSE >/dev/null 2>&1; then
+        tar -xOzf "$tmp/$package" LICENSE > "$tmp/stage/LICENSE"
+    fi
+    chmod 0755 "$tmp/stage/proxyctl" "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh"
+
+    core=$(cat "$tmp/stage/core-version")
+    [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid pinned core version'
+    corefile="sing-box-$core-darwin-$arch.tar.gz"
+    stage "Downloading and verifying sing-box $core"
+    note "  Downloading $corefile"
+    digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
+    [[ $digest =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed pinned upstream checksum'
+    download_darwin "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile" large
+    actual_core=$(shasum -a 256 "$tmp/$corefile" | awk '{print $1}')
+    [[ $actual_core == "$digest" ]] || die 'sing-box SHA-256 mismatch'
+    note '  sing-box SHA-256 verified'
+    tar -xOzf "$tmp/$corefile" "sing-box-$core-darwin-$arch/sing-box" > "$tmp/stage/sing-box"
+    chmod 0755 "$tmp/stage/sing-box"
+
+    stage 'Validating sing-box configuration and compatibility'
+    cfg="$tmp/stage/config.json"
+    if [[ -f "$ETC/config.json" ]]; then
+        cfg="$ETC/config.json"
+        note '  Existing configuration detected; preserving it'
+    else
+        note '  Validating default configuration'
+    fi
+    "$tmp/stage/sing-box" check -c "$cfg" >/dev/null 2>&1 || die 'candidate core rejected configuration'
+    note '  Configuration checks passed'
+
+    stage 'Installing versioned program files'
+    mkdir -p "$BASE/versions" "$HOME/.local/bin"
+    touch "$BASE/.managed"
+    if [[ -e "$BASE/$target" ]]; then
+        rm -rf -- "$BASE/$target"
+    fi
+    install_stage=$(mktemp -d "$BASE/versions/.stage.XXXXXX")
+    chmod 0755 "$install_stage"
+    cp "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$tmp/stage/core-checksums.txt" "$install_stage/"
+    if [[ -f "$tmp/stage/LICENSE" ]]; then cp "$tmp/stage/LICENSE" "$install_stage/"; fi
+    chmod 0755 "$install_stage/proxyctl" "$install_stage/sing-box" "$install_stage/install.sh" "$install_stage/uninstall.sh"
+    chmod 0644 "$install_stage/core-version" "$install_stage/core-checksums.txt"
+    mv "$install_stage" "$BASE/$target"
+
+    if [[ -z $old ]]; then
+        stage 'Initializing user configuration and command link'
+        if [[ ! -e "$ETC/config.json" ]]; then
+            cp "$tmp/stage/config.json" "$ETC/config.json"
+            chmod 0600 "$ETC/config.json"
+        fi
+        switch_link_darwin current "$target"
+        ln -sfn "$BASE/current/proxyctl" "$LINK"
+        note '  Installed in user mode (no sudo required)'
+    else
+        stage 'Activating version and checking service'
+        activate_darwin "$target"
+        ln -sfn "$BASE/current/proxyctl" "$LINK"
+    fi
+
+    note ''
+    if [[ -n $old ]]; then
+        note "Update complete: proxyctl $version (sing-box $core)"
+    else
+        note "Installation complete: proxyctl $version (sing-box $core)"
+    fi
+    note "  Executable: $LINK"
+    note "  Config:     $ETC/config.json"
+    note '  Listener:   127.0.0.1:7890 (HTTP/SOCKS5)'
+    note '  Privileges: user mode by default (sudo requested only for TUN)'
+    if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+        note ''
+        note "  Add ~/.local/bin to your PATH:"
+        note '    export PATH="$HOME/.local/bin:$PATH"'
+    fi
+    if $was_active; then
+        note '  Service:    running'
+    else
+        note '  Service:    stopped'
+        note '  Next: proxyctl sub add <url> && proxyctl start'
+    fi
+    note '  Help:       proxyctl --help'
+    exit 0
+fi
+
+# ==============================================================================
+# Linux (Ubuntu 22.04 / 24.04 systemd): Host installation
+# ==============================================================================
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+readonly BASE=/opt/proxyctl ETC=/etc/proxyctl UNIT=/etc/systemd/system/proxyctl.service LINK=/usr/local/bin/proxyctl
+
+stage 'Checking system, dependencies and installation ownership'
+[[ $EUID == 0 ]] || die 'run with sudo'
+[[ $OS_NAME == Linux && -r /etc/os-release ]] || die 'Linux or macOS required'
 # shellcheck disable=SC1091
 . /etc/os-release
 [[ ${ID:-} == ubuntu && ( ${VERSION_ID:-} == 22.04 || ${VERSION_ID:-} == 24.04 ) ]] || die 'Ubuntu 22.04 or 24.04 required'

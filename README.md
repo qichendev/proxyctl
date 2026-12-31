@@ -8,12 +8,28 @@ A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 
 ## Supported platform
 
-- Ubuntu 22.04 and 24.04 with systemd; amd64 and arm64 release targets.
-- Required: Bash, curl, ca-certificates, tar, sha256sum, flock, systemctl.
-- Mixed HTTP/SOCKS inbound bound to **127.0.0.1:7890**. No TUN, firewall modifications, system proxy or background management daemon.
+- **macOS** (amd64 / arm64): native user-level installation (no `sudo` required by default; `sudo` requested on demand only for `tun enable`).
+- **Windows** (amd64 / arm64): native user-level installation via PowerShell (no UAC required by default; UAC requested on demand only for `tun enable`).
+- **Ubuntu 22.04 and 24.04** (amd64 / arm64) with systemd.
+- **Docker** (amd64 / arm64): see [DOCKER.md](DOCKER.md).
+- Mixed HTTP/SOCKS inbound bound to **127.0.0.1:7890** by default, plus optional TUN transparent proxy.
 - sing-box is downloaded separately from its upstream release, not embedded. The version and upstream SHA-256 digests are pinned in the package. No GitHub REST API token or Python runtime is needed to install.
 
 ## Install
+
+### macOS (user mode, no sudo)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | bash
+```
+
+### Windows (PowerShell, user mode, no UAC)
+
+```powershell
+irm https://raw.githubusercontent.com/qichendev/proxyctl/main/install.ps1 | iex
+```
+
+### Ubuntu (systemd, requires sudo)
 
 Review the script before running it as root:
 

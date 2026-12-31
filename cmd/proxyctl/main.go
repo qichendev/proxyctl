@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,14 +37,12 @@ Usage:
   proxyctl node prune [--timeout ms] [--url url]   Remove unreachable nodes
   proxyctl node remove <tag|number|name>
   proxyctl tun enable|disable|status               Toggle TUN transparent proxy
-  proxyctl env [--unset]                           Print shell exports
+  proxyctl env [--unset] [--shell NAME]            Print shell exports
   proxyctl exec -- <command> [args]                Run a command with proxy environment
   proxyctl update [--version vX.Y.Z] [--quiet]
   proxyctl rollback [--quiet]
   proxyctl uninstall [--purge] [--quiet]
   proxyctl help
-
-Use sudo for configuration and service changes. No interactive UI.
 `
 
 func main() {
@@ -58,11 +57,8 @@ func main() {
 }
 
 func printHelp() {
-	if manager.Runtime != "docker" {
-		fmt.Print(help)
-		return
-	}
-	fmt.Print(`proxyctl - Docker
+	if manager.IsDockerRuntime() {
+		fmt.Print(`proxyctl - Docker
   proxyctl status [--json]                         Listener state and active node
   proxyctl version
   proxyctl config check
@@ -77,11 +73,19 @@ func printHelp() {
   proxyctl node prune [--timeout ms] [--url url]
   proxyctl node remove <tag|number|name>
   proxyctl tun enable|disable|status               Container transparent proxy
-  proxyctl env [--unset]
+  proxyctl env [--unset] [--shell NAME]
   proxyctl exec -- <command> [args]
 
 Node switches apply instantly via Clash API; config changes reload sing-box in-place.
 `)
+		return
+	}
+	fmt.Print(help)
+	if manager.IsUserRuntime() {
+		fmt.Print("\nRuns with user privileges by default; administrator privileges are only requested for TUN mode.\n")
+	} else {
+		fmt.Print("\nUse sudo for configuration and service changes. No interactive UI.\n")
+	}
 }
 
 func run(args []string) error {
@@ -89,7 +93,7 @@ func run(args []string) error {
 		printHelp()
 		return nil
 	}
-	if manager.Runtime == "docker" {
+	if manager.IsDockerRuntime() {
 		switch args[0] {
 		case "start", "stop", "restart", "logs":
 			return fmt.Errorf("on the host run: docker %s <container>", args[0])
@@ -109,7 +113,7 @@ func run(args []string) error {
 			return usage()
 		}
 		fmt.Println("proxyctl", version)
-		return manager.Command(manager.CorePath, "version")
+		return manager.Command(manager.CorePath(), "version")
 	case "serve":
 		return serve(rest)
 	case "tun":
@@ -118,15 +122,20 @@ func run(args []string) error {
 		if len(rest) > 1 || (len(rest) == 1 && rest[0] != "--json") {
 			return usage()
 		}
+		_ = manager.EnsureUserFiles()
+		nodeFallback := "unavailable (run with sudo)"
+		if manager.IsUserRuntime() {
+			nodeFallback = "uninitialized"
+		}
 		s := map[string]string{
 			"service":   manager.Query("is-active"),
 			"autostart": manager.Query("is-enabled"),
 			"mixed":     "127.0.0.1:7890",
-			"node":      "unavailable (run with sudo)",
+			"node":      nodeFallback,
 			"version":   version,
 		}
 		keys := []string{"version", "service", "autostart", "mixed", "node"}
-		if c, err := manager.Load(manager.ConfigPath); err == nil {
+		if c, err := manager.Load(manager.ConfigPath()); err == nil {
 			s["node"] = c.SelectedNode()
 			if live, err := manager.CurrentNode(c); err == nil {
 				s["node"] = live
@@ -141,7 +150,7 @@ func run(args []string) error {
 			}
 			keys = append(keys, "mode", "hot_switch")
 		}
-		if manager.Runtime == "docker" {
+		if manager.IsDockerRuntime() {
 			s["runtime"] = "docker"
 			if manager.DockerManaged() {
 				s["node_source"] = "live (in-container reload)"
@@ -149,6 +158,18 @@ func run(args []string) error {
 				s["node_source"] = "saved config (restart after changes)"
 			}
 			keys = append(keys, "runtime", "node_source")
+		} else if manager.IsUserRuntime() {
+			s["runtime"] = "user"
+			if st, ok := manager.ControlHealth(); ok {
+				if st.Elevated {
+					s["privilege"] = "elevated (admin)"
+				} else {
+					s["privilege"] = "user"
+				}
+				keys = append(keys, "runtime", "privilege")
+			} else {
+				keys = append(keys, "runtime")
+			}
 		}
 		if len(rest) == 1 {
 			return json.NewEncoder(os.Stdout).Encode(s)
@@ -161,35 +182,43 @@ func run(args []string) error {
 		if len(rest) != 0 {
 			return usage()
 		}
+		if err := manager.EnsureUserFiles(); err != nil {
+			return err
+		}
 		unlock, err := manager.Lock()
 		if err != nil {
 			return err
 		}
 		defer unlock()
+		var tun bool
 		if args[0] == "start" || args[0] == "restart" {
-			if _, err = manager.EnsureConfig(manager.ConfigPath); err != nil {
+			c, err := manager.EnsureConfig(manager.ConfigPath())
+			if err != nil {
 				return err
 			}
-			if err = manager.Check(manager.ConfigPath); err != nil {
+			if err = manager.Check(manager.ConfigPath()); err != nil {
 				return err
 			}
+			tun = c.TunEnabled()
 		}
-		if err = manager.Systemctl(args[0]); err != nil {
-			return err
-		}
-		if args[0] == "start" || args[0] == "restart" {
-			return manager.Healthy()
+		switch args[0] {
+		case "start":
+			return manager.ServiceStart(tun)
+		case "stop":
+			return manager.ServiceStop()
+		case "restart":
+			return manager.ServiceRestart(tun)
+		case "enable":
+			return manager.ServiceEnable()
+		case "disable":
+			return manager.ServiceDisable()
 		}
 		return nil
 	case "logs":
 		if len(rest) > 1 || (len(rest) == 1 && rest[0] != "-f") {
 			return usage()
 		}
-		a := append([]string{"-u", manager.Unit, "-n", "100", "--no-pager"}, rest...)
-		cmd := exec.Command("/usr/bin/journalctl", a...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		return cmd.Run()
+		return manager.ServiceLogs(len(rest) == 1)
 	case "config":
 		if len(rest) != 1 || rest[0] != "check" {
 			return usage()
@@ -197,7 +226,10 @@ func run(args []string) error {
 		if !manager.CanManage() {
 			return errors.New("use the proxyctl image user or sudo on the host")
 		}
-		if err := manager.Check(manager.ConfigPath); err != nil {
+		if err := manager.EnsureUserFiles(); err != nil {
+			return err
+		}
+		if err := manager.Check(manager.ConfigPath()); err != nil {
 			return err
 		}
 		fmt.Println("Configuration valid")
@@ -207,16 +239,7 @@ func run(args []string) error {
 	case "node":
 		return node(rest)
 	case "env":
-		if len(rest) > 1 || (len(rest) == 1 && rest[0] != "--unset") {
-			return usage()
-		}
-		if len(rest) == 1 {
-			fmt.Println("unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY")
-			return nil
-		}
-		fmt.Print("export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 all_proxy=socks5h://127.0.0.1:7890\n")
-		fmt.Print("export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1\n")
-		return nil
+		return printEnv(rest)
 	case "exec":
 		if len(rest) < 2 || rest[0] != "--" {
 			return usage()
@@ -238,23 +261,74 @@ func run(args []string) error {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		return cmd.Run()
 	case "update", "rollback", "uninstall":
-		if os.Geteuid() != 0 {
-			return errors.New("this operation requires sudo")
+		return manager.RunLifecycleScript(args[0], rest)
+	default:
+		return usage()
+	}
+}
+
+func printEnv(args []string) error {
+	unset := false
+	shell := "bash"
+	if runtime.GOOS == "windows" {
+		shell = "powershell"
+	}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--unset":
+			unset = true
+		case "--shell":
+			if i+1 >= len(args) {
+				return usage()
+			}
+			shell = strings.ToLower(args[i+1])
+			i++
+		default:
+			return usage()
 		}
-		path := "/opt/proxyctl/current/install.sh"
-		var a []string
-		switch args[0] {
-		case "update":
-			a = append([]string{"--update"}, rest...)
-		case "rollback":
-			a = append([]string{"--rollback"}, rest...)
-		case "uninstall":
-			path = "/opt/proxyctl/current/uninstall.sh"
-			a = rest
+	}
+	switch shell {
+	case "bash", "zsh", "sh":
+		if unset {
+			fmt.Println("unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY")
+			return nil
 		}
-		cmd := exec.Command("/bin/bash", append([]string{path}, a...)...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		return cmd.Run()
+		fmt.Print("export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 all_proxy=socks5h://127.0.0.1:7890\n")
+		fmt.Print("export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy ALL_PROXY=$all_proxy no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1\n")
+		return nil
+	case "fish":
+		if unset {
+			fmt.Println("set -e http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY")
+			return nil
+		}
+		fmt.Println("set -gx http_proxy http://127.0.0.1:7890; set -gx https_proxy http://127.0.0.1:7890; set -gx all_proxy socks5h://127.0.0.1:7890")
+		fmt.Println("set -gx HTTP_PROXY http://127.0.0.1:7890; set -gx HTTPS_PROXY http://127.0.0.1:7890; set -gx ALL_PROXY socks5h://127.0.0.1:7890")
+		fmt.Println("set -gx no_proxy localhost,127.0.0.1,::1; set -gx NO_PROXY localhost,127.0.0.1,::1")
+		return nil
+	case "powershell", "pwsh":
+		if unset {
+			fmt.Println("Remove-Item Env:http_proxy,Env:https_proxy,Env:all_proxy,Env:HTTP_PROXY,Env:HTTPS_PROXY,Env:ALL_PROXY,Env:no_proxy,Env:NO_PROXY -ErrorAction SilentlyContinue")
+			return nil
+		}
+		fmt.Println(`$env:http_proxy="http://127.0.0.1:7890"; $env:https_proxy="http://127.0.0.1:7890"; $env:all_proxy="socks5h://127.0.0.1:7890"`)
+		fmt.Println(`$env:HTTP_PROXY=$env:http_proxy; $env:HTTPS_PROXY=$env:https_proxy; $env:ALL_PROXY=$env:all_proxy; $env:no_proxy="localhost,127.0.0.1,::1"; $env:NO_PROXY="localhost,127.0.0.1,::1"`)
+		return nil
+	case "cmd":
+		if unset {
+			for _, k := range []string{"http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"} {
+				fmt.Printf("set %s=\n", k)
+			}
+			return nil
+		}
+		fmt.Println("set http_proxy=http://127.0.0.1:7890")
+		fmt.Println("set https_proxy=http://127.0.0.1:7890")
+		fmt.Println("set all_proxy=socks5h://127.0.0.1:7890")
+		fmt.Println("set HTTP_PROXY=http://127.0.0.1:7890")
+		fmt.Println("set HTTPS_PROXY=http://127.0.0.1:7890")
+		fmt.Println("set ALL_PROXY=socks5h://127.0.0.1:7890")
+		fmt.Println("set no_proxy=localhost,127.0.0.1,::1")
+		fmt.Println("set NO_PROXY=localhost,127.0.0.1,::1")
+		return nil
 	default:
 		return usage()
 	}
@@ -407,7 +481,7 @@ func pruneNodesLocked(c manager.Config, s sources, testURL string, timeoutMs int
 			return 0, err
 		}
 	}
-	if err := manager.Apply(manager.ConfigPath, c); err != nil {
+	if err := manager.Apply(manager.ConfigPath(), c); err != nil {
 		return 0, err
 	}
 	return len(bad), nil
@@ -420,12 +494,15 @@ func node(args []string) error {
 	if !manager.CanManage() {
 		return errors.New("use the proxyctl image user or sudo on the host")
 	}
+	if err := manager.EnsureUserFiles(); err != nil {
+		return err
+	}
 	unlock, err := manager.Lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	c, err := manager.Load(manager.ConfigPath)
+	c, err := manager.Load(manager.ConfigPath())
 	if err != nil {
 		return err
 	}
@@ -521,13 +598,13 @@ func node(args []string) error {
 			}
 		}
 		c.SetSelectedNode(tag)
-		hot, err := manager.ApplyHotSwitch(manager.ConfigPath, c, tag)
+		hot, err := manager.ApplyHotSwitch(manager.ConfigPath(), c, tag)
 		if err != nil {
 			return err
 		}
 		if hot {
 			fmt.Printf("Switched to %s (hot)\n", tag)
-		} else if manager.Runtime == "docker" && !manager.DockerManaged() {
+		} else if manager.IsDockerRuntime() && !manager.DockerManaged() {
 			fmt.Println("Configuration saved. Restart the container to apply changes.")
 		} else {
 			fmt.Printf("Switched to %s\n", tag)
@@ -564,10 +641,10 @@ func node(args []string) error {
 	default:
 		return usage()
 	}
-	if err = manager.Apply(manager.ConfigPath, c); err != nil {
+	if err = manager.Apply(manager.ConfigPath(), c); err != nil {
 		return err
 	}
-	if manager.Runtime == "docker" && !manager.DockerManaged() {
+	if manager.IsDockerRuntime() && !manager.DockerManaged() {
 		fmt.Println("Configuration saved. Restart the container to apply changes.")
 		return nil
 	}

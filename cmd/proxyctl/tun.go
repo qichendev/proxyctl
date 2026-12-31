@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"runtime"
 
 	"github.com/qichendev/proxyctl/internal/manager"
 )
@@ -14,14 +15,29 @@ func tunCmd(args []string) error {
 	if !manager.CanManage() {
 		return errors.New("use the proxyctl image user or sudo on the host")
 	}
+	if err := manager.EnsureUserFiles(); err != nil {
+		return err
+	}
 	switch args[0] {
 	case "status":
-		c, err := manager.Load(manager.ConfigPath)
+		c, err := manager.Load(manager.ConfigPath())
 		if err != nil {
 			return err
 		}
 		if c.TunEnabled() {
-			fmt.Println("enabled (interface: proxyctl0, address: 172.19.0.1/30)")
+			iface := "proxyctl0"
+			if runtime.GOOS == "darwin" {
+				iface = "auto (utun)"
+			}
+			extra := ""
+			if manager.IsUserRuntime() {
+				if st, ok := manager.ControlHealth(); ok && st.Elevated {
+					extra = ", privilege: elevated"
+				} else if ok {
+					extra = ", privilege: user (restart required for TUN)"
+				}
+			}
+			fmt.Printf("enabled (interface: %s, address: 172.19.0.1/30%s)\n", iface, extra)
 		} else {
 			fmt.Println("disabled (mixed proxy only on 127.0.0.1:7890)")
 		}
@@ -38,7 +54,7 @@ func tunCmd(args []string) error {
 			return err
 		}
 		defer unlock()
-		c, err := manager.Load(manager.ConfigPath)
+		c, err := manager.Load(manager.ConfigPath())
 		if err != nil {
 			return err
 		}
@@ -51,22 +67,11 @@ func tunCmd(args []string) error {
 			return nil
 		}
 		c.SetTunEnabled(enable)
-		if err := manager.Apply(manager.ConfigPath, c); err != nil {
+		msg, err := manager.ApplyTunChange(manager.ConfigPath(), c, enable)
+		if err != nil {
 			return err
 		}
-		if enable {
-			if manager.Runtime == "docker" && !manager.DockerManaged() {
-				fmt.Println("TUN enabled in config. Restart the container to apply changes.")
-			} else {
-				fmt.Println("TUN transparent proxy enabled")
-			}
-		} else {
-			if manager.Runtime == "docker" && !manager.DockerManaged() {
-				fmt.Println("TUN disabled in config. Restart the container to apply changes.")
-			} else {
-				fmt.Println("TUN transparent proxy disabled")
-			}
-		}
+		fmt.Println(msg)
 		return nil
 	default:
 		return usage()

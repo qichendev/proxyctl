@@ -1,57 +1,19 @@
 package manager
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
-
-const (
-	Unit         = "proxyctl.service"
-	LockPath     = "/run/proxyctl/operation.lock"
-	ServePIDPath = "/etc/proxyctl/.serve.pid"
-)
-
-// Set at link time only in the container image.
-var Runtime = "systemd"
-
-func CanManage() bool {
-	if Runtime == "docker" {
-		return os.Geteuid() == 10001 || os.Geteuid() == 0
-	}
-	return os.Geteuid() == 0
-}
-
-func Lock() (func(), error) {
-	if !CanManage() {
-		return nil, errors.New("use the proxyctl image user or sudo on the host")
-	}
-	path := LockPath
-	if Runtime == "docker" {
-		path = "/etc/proxyctl/.operation.lock"
-	} else {
-		if err := os.Mkdir("/run/proxyctl", 0700); err != nil && !os.IsExist(err) {
-			return nil, err
-		}
-	}
-	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if err != nil {
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	if err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, errors.New("another proxyctl operation is running")
-	}
-	return func() { syscall.Flock(fd, syscall.LOCK_UN); f.Close() }, nil
-}
 
 func Command(path string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -61,39 +23,13 @@ func Command(path string, args ...string) error {
 	return cmd.Run()
 }
 
-func Systemctl(args ...string) error {
-	return Command("/usr/bin/systemctl", append(args, Unit)...)
-}
-
-func Query(arg string) string {
-	if Runtime == "docker" {
-		if arg == "is-enabled" {
-			return "managed by Docker"
-		}
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), time.Second)
-		if err != nil {
-			return "listener unavailable"
-		}
-		conn.Close()
-		return "listening"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, _ := exec.CommandContext(ctx, "/usr/bin/systemctl", arg, Unit).Output()
-	for len(out) > 0 && (out[len(out)-1] == '\n' || out[len(out)-1] == '\r') {
-		out = out[:len(out)-1]
-	}
-	if len(out) == 0 {
-		return "unknown"
-	}
-	return string(out)
-}
-
 func Check(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	cmd := exec.CommandContext(ctx, CorePath(), "check", "-c", path)
+	PrepareChild(cmd)
 	// Avoid printing potentially credential-bearing validation details.
-	if err := exec.CommandContext(ctx, CorePath, "check", "-c", path).Run(); err != nil {
+	if err := cmd.Run(); err != nil {
 		return errors.New("sing-box configuration check failed; configuration unchanged")
 	}
 	return nil
@@ -102,6 +38,9 @@ func Check(path string) error {
 // EnsureConfig normalizes an existing config on disk if needed (e.g. migrating legacy
 // config.json or initializing a per-instance clash_api secret on first startup).
 func EnsureConfig(path string) (Config, error) {
+	if err := EnsureUserFiles(); err != nil {
+		return Config{}, err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, err
@@ -137,8 +76,13 @@ func EnsureConfig(path string) (Config, error) {
 }
 
 func Healthy() error {
-	for i := 0; i < 25; i++ {
-		active := Runtime == "docker" || Query("is-active") == "active"
+	return HealthyTimeout(5 * time.Second)
+}
+
+func HealthyTimeout(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		active := IsDockerRuntime() || IsUserRuntime() || Query("is-active") == "active"
 		if active {
 			c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), 300*time.Millisecond)
 			if err == nil {
@@ -152,7 +96,7 @@ func Healthy() error {
 }
 
 func servePID() int {
-	b, err := os.ReadFile(ServePIDPath)
+	b, err := os.ReadFile(ServePIDPath())
 	if err != nil {
 		return 0
 	}
@@ -160,7 +104,7 @@ func servePID() int {
 	if err != nil || pid <= 0 {
 		return 0
 	}
-	if err := syscall.Kill(pid, 0); err != nil {
+	if !ProcessAlive(pid) {
 		return 0
 	}
 	return pid
@@ -168,49 +112,41 @@ func servePID() int {
 
 // DockerManaged reports whether proxyctl serve is supervising sing-box in the container.
 func DockerManaged() bool {
-	return Runtime == "docker" && servePID() > 0
+	if !IsDockerRuntime() {
+		return false
+	}
+	if _, ok := ControlHealth(); ok {
+		return true
+	}
+	return servePID() > 0
 }
 
-// ReloadDocker signals proxyctl serve to reload sing-box without restarting the container.
-func ReloadDocker() error {
+// SupervisorRunning reports whether a proxyctl serve supervisor is active.
+func SupervisorRunning() bool {
+	if _, ok := ControlHealth(); ok {
+		return true
+	}
+	return IsDockerRuntime() && servePID() > 0
+}
+
+// ReloadSupervisor signals proxyctl serve to reload sing-box without restarting the container/process.
+func ReloadSupervisor() error {
+	if _, ok := ControlHealth(); ok {
+		if err := ControlReload(); err != nil {
+			return err
+		}
+		return Healthy()
+	}
 	pid := servePID()
 	if pid == 0 {
-		return errors.New("container supervisor is not running")
+		return errors.New("supervisor is not running")
 	}
-	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+	if err := SignalHUP(pid); err != nil {
 		return err
 	}
 	// Give the supervisor a brief moment to stop the old child before probing readiness.
 	time.Sleep(300 * time.Millisecond)
 	return Healthy()
-}
-
-// CheckTunPrereqs verifies container prerequisites (/dev/net/tun and CAP_NET_ADMIN).
-func CheckTunPrereqs() error {
-	if _, err := os.Stat("/dev/net/tun"); err != nil {
-		return errors.New("/dev/net/tun not found; start container with: --cap-add=NET_ADMIN --device=/dev/net/tun")
-	}
-	// Check bounding capability bit 12 (CAP_NET_ADMIN = 1 << 12 = 0x1000).
-	b, err := os.ReadFile("/proc/self/status")
-	if err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
-			if strings.HasPrefix(line, "CapBnd:") {
-				hexStr := strings.TrimSpace(strings.TrimPrefix(line, "CapBnd:"))
-				if v, err := strconv.ParseUint(hexStr, 16, 64); err == nil {
-					if v&(1<<12) == 0 {
-						return errors.New("CAP_NET_ADMIN capability missing; start container with: --cap-add=NET_ADMIN --device=/dev/net/tun")
-					}
-				}
-				break
-			}
-		}
-	}
-	if Runtime == "docker" && os.Geteuid() != 0 {
-		if _, err := os.Stat(TunCorePath); err != nil {
-			return errors.New("tun-capable sing-box binary missing; rebuild container image or run as root")
-		}
-	}
-	return nil
 }
 
 // ApplyHotSwitch writes the updated selected node to disk and hot-switches the running
@@ -242,9 +178,9 @@ func ApplyHotSwitch(path string, c Config, tag string) (bool, error) {
 	}
 
 	// Fallback if running sing-box has not loaded clash_api yet (e.g. upgrading legacy config).
-	if Runtime == "docker" {
-		if DockerManaged() {
-			if rErr := ReloadDocker(); rErr == nil {
+	if IsDockerRuntime() || IsUserRuntime() {
+		if SupervisorRunning() {
+			if rErr := ReloadSupervisor(); rErr == nil {
 				return false, nil
 			}
 		}
@@ -253,14 +189,13 @@ func ApplyHotSwitch(path string, c Config, tag string) (bool, error) {
 	if Query("is-active") != "active" {
 		return false, nil
 	}
-	if err = Systemctl("restart"); err == nil {
-		err = Healthy()
-	}
+	err = ServiceRestart(c.TunEnabled())
 	return false, err
 }
 
-// Apply validates, atomically replaces config.json, and reloads sing-box (via SIGHUP in Docker
-// when supervised by proxyctl serve, or systemctl restart on systemd) with automatic rollback on failure.
+// Apply validates, atomically replaces config.json, and reloads sing-box (via control API /
+// SIGHUP when supervised by proxyctl serve, or systemctl restart on systemd) with automatic
+// rollback on failure.
 func Apply(path string, c Config) error {
 	c, err := Normalize(c)
 	if err != nil {
@@ -282,7 +217,7 @@ func Apply(path string, c Config) error {
 	if err = Check(staged); err != nil {
 		return err
 	}
-	wasActive := (Runtime != "docker" && Query("is-active") == "active") || DockerManaged()
+	wasActive := (IsSystemdRuntime() && Query("is-active") == "active") || SupervisorRunning()
 	if err = os.Rename(staged, path); err != nil {
 		return err
 	}
@@ -290,8 +225,8 @@ func Apply(path string, c Config) error {
 		return nil
 	}
 
-	if Runtime == "docker" {
-		if err = ReloadDocker(); err == nil {
+	if IsDockerRuntime() || IsUserRuntime() {
+		if err = ReloadSupervisor(); err == nil {
 			return nil
 		}
 		if old == nil {
@@ -303,7 +238,7 @@ func Apply(path string, c Config) error {
 			rbErr = os.Rename(rollback, path)
 		}
 		if rbErr == nil {
-			rbErr = ReloadDocker()
+			rbErr = ReloadSupervisor()
 		}
 		if rbErr != nil {
 			return fmt.Errorf("apply failed (%v), rollback failed (%v)", err, rbErr)
@@ -311,9 +246,7 @@ func Apply(path string, c Config) error {
 		return fmt.Errorf("apply failed; previous configuration restored: %w", err)
 	}
 
-	if err = Systemctl("restart"); err == nil {
-		err = Healthy()
-	}
+	err = ServiceRestart(c.TunEnabled())
 	if err == nil {
 		return nil
 	}
@@ -327,14 +260,169 @@ func Apply(path string, c Config) error {
 		rbErr = os.Rename(rollback, path)
 	}
 	if rbErr == nil {
-		_ = Systemctl("reset-failed")
-		rbErr = Systemctl("restart")
-	}
-	if rbErr == nil {
-		rbErr = Healthy()
+		rbErr = ServiceRestart(false)
 	}
 	if rbErr != nil {
 		return fmt.Errorf("apply failed (%v), rollback failed (%v)", err, rbErr)
 	}
 	return fmt.Errorf("apply failed; previous configuration restored: %w", err)
+}
+
+// ApplyTunChange applies a TUN enable/disable transition.
+// In user runtime (macOS/Windows), enabling TUN on a running non-elevated supervisor
+// cleanly stops it and requests on-demand elevation; disabling TUN cleanly drops back
+// to an unprivileged user supervisor without requesting elevation.
+func ApplyTunChange(path string, c Config, enable bool) (string, error) {
+	if !IsUserRuntime() {
+		if err := Apply(path, c); err != nil {
+			return "", err
+		}
+		if enable {
+			if IsDockerRuntime() && !DockerManaged() {
+				return "TUN enabled in config. Restart the container to apply changes.", nil
+			}
+			return "TUN transparent proxy enabled", nil
+		}
+		if IsDockerRuntime() && !DockerManaged() {
+			return "TUN disabled in config. Restart the container to apply changes.", nil
+		}
+		return "TUN transparent proxy disabled", nil
+	}
+
+	c, err := Normalize(c)
+	if err != nil {
+		return "", err
+	}
+	data, err := Encode(c)
+	if err != nil {
+		return "", err
+	}
+	old, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	staged, err := Stage(path, data)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(staged)
+	if err = Check(staged); err != nil {
+		return "", err
+	}
+
+	st, running := ControlHealth()
+	if err = os.Rename(staged, path); err != nil {
+		return "", err
+	}
+	if !running {
+		if enable {
+			return "TUN enabled in config. Run 'proxyctl start' (will request administrator privileges) to activate.", nil
+		}
+		return "TUN disabled in config.", nil
+	}
+
+	restoreOld := func(elevated bool) error {
+		if old == nil {
+			return errors.New("no previous configuration")
+		}
+		rb, rbErr := Stage(path, old)
+		if rbErr != nil {
+			return rbErr
+		}
+		defer os.Remove(rb)
+		if rbErr = os.Rename(rb, path); rbErr != nil {
+			return rbErr
+		}
+		return StartServe(elevated)
+	}
+
+	if enable {
+		if st.Elevated {
+			if err := ReloadSupervisor(); err != nil {
+				_ = restoreOld(true)
+				return "", fmt.Errorf("reload failed; previous configuration restored: %w", err)
+			}
+			return "TUN transparent proxy enabled", nil
+		}
+		// Transition from unprivileged user serve -> elevated serve on demand.
+		if err := ServiceStop(); err != nil {
+			_ = restoreOld(false)
+			return "", fmt.Errorf("failed to stop user supervisor before elevation: %w", err)
+		}
+		if err := StartServe(true); err != nil {
+			rbErr := restoreOld(false)
+			if rbErr != nil {
+				return "", fmt.Errorf("failed to start elevated TUN service (%v); rollback failed (%v)", err, rbErr)
+			}
+			return "", fmt.Errorf("failed to start elevated TUN service; restored user mode: %w", err)
+		}
+		return "TUN transparent proxy enabled (elevated)", nil
+	}
+
+	// Disabling TUN: if currently elevated, stop elevated supervisor and drop back to unprivileged user mode (no elevation needed).
+	if st.Elevated {
+		if err := ServiceStop(); err != nil {
+			return "", fmt.Errorf("failed to stop elevated supervisor: %w", err)
+		}
+		if err := StartServe(false); err != nil {
+			return "", fmt.Errorf("TUN disabled, failed to restart unprivileged service: %w", err)
+		}
+		return "TUN transparent proxy disabled (returned to user privileges)", nil
+	}
+	if err := ReloadSupervisor(); err != nil {
+		return "", err
+	}
+	return "TUN transparent proxy disabled", nil
+}
+
+// TailLogFile prints the last n lines of path and optionally follows appended output.
+func TailLogFile(path string, n int, follow bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, "No log file yet (service has not been started).")
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+		if len(lines) > n {
+			lines = lines[len(lines)-n:]
+		}
+	}
+	for _, l := range lines {
+		fmt.Println(l)
+	}
+	if !follow {
+		return sc.Err()
+	}
+
+	sig := make(chan os.Signal, 1)
+	NotifyTermSignals(sig)
+	defer signal.Stop(sig)
+
+	reader := bufio.NewReader(f)
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			fmt.Print(line)
+		}
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, io.EOF) {
+			return err
+		}
+		select {
+		case <-sig:
+			return nil
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
 }

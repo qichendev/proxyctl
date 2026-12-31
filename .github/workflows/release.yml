@@ -46,12 +46,17 @@ jobs:
           go-version: '1.23.x'
           cache: false
       - if: steps.target.outputs.publish == 'true'
-        run: go vet ./...
+        run: |
+          GOOS=linux go vet ./...
+          GOOS=darwin go vet ./...
+          GOOS=windows go vet ./...
       - name: Package releases
         if: steps.target.outputs.publish == 'true'
         env:
           VERSION: ${{ steps.target.outputs.version }}
-        run: bash scripts/package.sh "$VERSION"
+        run: |
+          command -v zip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip)
+          bash scripts/package.sh "$VERSION"
       - name: Publish stable release
         if: steps.target.outputs.publish == 'true'
         env:
@@ -64,7 +69,7 @@ jobs:
           else
             target=(--target "$GITHUB_SHA")
           fi
-          gh release create "$VERSION" dist/proxyctl_linux_*.tar.gz dist/checksums.txt "${target[@]}" --generate-notes --latest
+          gh release create "$VERSION" dist/proxyctl_linux_*.tar.gz dist/proxyctl_darwin_*.tar.gz dist/proxyctl_windows_*.zip dist/checksums.txt "${target[@]}" --generate-notes --latest
       - name: Verify the public default curl installer and latest update
         if: steps.target.outputs.publish == 'true' && github.ref == 'refs/heads/main'
         env:
