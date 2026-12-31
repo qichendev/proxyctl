@@ -344,7 +344,7 @@ func serve(args []string) error {
 			return err
 		}
 		fmt.Fprintln(logOut, "proxyctl serve: reloading sing-box")
-		manager.StopChild(cmd, done, 5*time.Second)
+		manager.StopChild(cmd, done, 3*time.Second)
 		nextCmd, nextDone, err := startSingBox(logOut, tracker)
 		if err != nil {
 			fmt.Fprintln(logOut, "proxyctl serve: reload start failed:", err)
@@ -359,11 +359,11 @@ func serve(args []string) error {
 	for {
 		select {
 		case <-sigTerm:
-			manager.StopChild(cmd, done, 10*time.Second)
+			manager.StopChild(cmd, done, 3*time.Second)
 			return nil
 
 		case <-stopReq:
-			manager.StopChild(cmd, done, 10*time.Second)
+			manager.StopChild(cmd, done, 3*time.Second)
 			return nil
 
 		case reply := <-reloadReq:

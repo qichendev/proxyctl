@@ -188,7 +188,7 @@ func ServiceStop() error {
 	if err := ControlStop(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, alive := ControlHealth(); !alive && !ProcessAlive(st.PID) {
 			return nil
@@ -199,7 +199,9 @@ func ServiceStop() error {
 }
 
 func ServiceRestart(tun bool) error {
-	_ = ServiceStop()
+	if err := ServiceStop(); err != nil {
+		return err
+	}
 	return StartServe(tun)
 }
 
