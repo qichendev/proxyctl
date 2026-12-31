@@ -63,8 +63,14 @@ docker exec proxyctl proxyctl status
 ## macOS 原生安装与使用（默认免 sudo）
 
 ```bash
+# 默认安装（直连 GitHub；若直连超时将自动切换多组公共镜像 + SHA-256 校验，包内已集成 sing-box）
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | bash
+
+# 中国大陆推荐（首步脚本也走加速源，后续自动多镜像容错 + SHA-256 校验）
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | bash
 ```
+
+> 也支持手动指定或关闭镜像：`--mirror auto`（默认）/ `--mirror direct`（仅直连 GitHub）/ `--mirror https://...`（或环境变量 `PROXYCTL_GH_MIRROR`）。
 
 ```bash
 # 全程普通用户权限，无需 sudo
@@ -94,10 +100,14 @@ proxyctl uninstall --purge
 
 ## Windows 原生安装与使用（默认免 UAC）
 
-在 PowerShell 中运行（普通用户即可，无需“以管理员身份运行”）：
+在 PowerShell 中运行（普通用户即可，无需“以管理员身份运行”；安装包已内置 `sing-box.exe` 并支持直连超时自动切换多镜像 + SHA-256 校验）：
 
 ```powershell
+# 默认安装
 irm https://raw.githubusercontent.com/qichendev/proxyctl/main/install.ps1 | iex
+
+# 中国大陆推荐
+irm https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/proxyctl/main/install.ps1 | iex
 ```
 
 ```powershell
@@ -129,7 +139,11 @@ proxyctl uninstall --purge
 ## Ubuntu 宿主机安装与使用
 
 ```bash
+# 默认安装（直连超时自动切换多镜像 + SHA-256 校验，包内已集成 sing-box）
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash
+
+# 中国大陆推荐
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | sudo bash
 ```
 
 ```bash

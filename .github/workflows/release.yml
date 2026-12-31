@@ -55,7 +55,7 @@ jobs:
         env:
           VERSION: ${{ steps.target.outputs.version }}
         run: |
-          command -v zip >/dev/null || (sudo apt-get update && sudo apt-get install -y zip)
+          (command -v zip >/dev/null && command -v unzip >/dev/null) || (sudo apt-get update && sudo apt-get install -y zip unzip)
           bash scripts/package.sh "$VERSION"
       - name: Publish stable release
         if: steps.target.outputs.publish == 'true'

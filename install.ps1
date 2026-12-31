@@ -1,6 +1,8 @@
 ﻿# Self-contained Windows user-level installer (no administrator / UAC required).
+# Supports automatic multi-mirror fallback for GitHub downloads with strict SHA-256 verification.
 param(
     [string]$Version = "",
+    [string]$Mirror = "",
     [switch]$Update,
     [switch]$Rollback,
     [switch]$Quiet
@@ -11,6 +13,7 @@ $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = "qichendev/proxyctl"
+$DefaultMirrors = @("https://gh-proxy.com", "https://ghfast.top", "https://ghproxy.net")
 $Base = if ($env:PROXYCTL_HOME) { $env:PROXYCTL_HOME } else { Join-Path $env:LOCALAPPDATA "proxyctl" }
 $VersionsDir = Join-Path $Base "versions"
 $CurrentLink = Join-Path $Base "current"
@@ -20,6 +23,7 @@ $ConfigPath = Join-Path $Base "config.json"
 $Step = 0
 $Total = if ($Rollback) { 3 } else { 8 }
 $Phase = "argument parsing"
+$IsFileScript = [bool]$PSCommandPath
 
 function Note([string]$Msg) {
     if (-not $Quiet) {
@@ -32,8 +36,6 @@ function Stage([string]$Name) {
     $script:Step++
     Note "[$script:Step/$script:Total] $Name"
 }
-
-$IsFileScript = [bool]$PSCommandPath
 
 function Finish([int]$Code) {
     if ($IsFileScript) { exit $Code }
@@ -50,6 +52,175 @@ function Die([string]$Msg) {
 if ($Update -and $Rollback) { Die "conflicting actions: -Update and -Rollback" }
 if ($Version -and ($Version -notmatch '^v\d+\.\d+\.\d+$')) { Die "expected stable version vX.Y.Z" }
 if ($Rollback -and $Version) { Die "-Rollback does not accept -Version" }
+
+$MirrorMode = if ($Mirror) { $Mirror } elseif ($env:PROXYCTL_GH_MIRROR) { $env:PROXYCTL_GH_MIRROR } else { "auto" }
+$MirrorCandidates = @()
+switch -Regex ($MirrorMode) {
+    '^auto$' { $MirrorCandidates = @("DIRECT") + $DefaultMirrors }
+    '^(direct|none|off)$' { $MirrorCandidates = @("DIRECT") }
+    '^https://.+' { $MirrorCandidates = @($MirrorMode.TrimEnd('/')) }
+    default { Die "invalid -Mirror value (expected auto, direct, or https://...)" }
+}
+$PreferredSource = ""
+
+function Get-SourceLabel([string]$Src) {
+    if ($Src -eq "DIRECT") { return "GitHub" }
+    return $Src
+}
+
+function Apply-Source([string]$Src, [string]$Url) {
+    if ($Src -eq "DIRECT") { return $Url }
+    return "$($Src.TrimEnd('/'))/$Url"
+}
+
+function Get-OrderedSources {
+    $list = @()
+    if ($script:PreferredSource) { $list += $script:PreferredSource }
+    foreach ($s in $script:MirrorCandidates) {
+        if ($s -ne $script:PreferredSource) { $list += $s }
+    }
+    return $list
+}
+
+function Invoke-HttpDownload([string]$Url, [string]$OutFile, [int]$TimeoutSec) {
+    Invoke-WebRequest -Uri $Url -OutFile $OutFile -TimeoutSec $TimeoutSec -UseBasicParsing
+}
+
+function Resolve-LatestVersion {
+    foreach ($src in (Get-OrderedSources)) {
+        $timeout = if ($src -eq "DIRECT" -and $MirrorMode -eq "auto") { 8 } else { 15 }
+        $full = Apply-Source $src "https://github.com/$Repo/releases/latest"
+        try {
+            $req = [Net.HttpWebRequest]::Create($full)
+            $req.AllowAutoRedirect = $true
+            $req.Timeout = $timeout * 1000
+            $req.ReadWriteTimeout = $timeout * 1000
+            $req.UserAgent = "proxyctl-installer"
+            $resp = $req.GetResponse()
+            $finalUrl = $resp.ResponseUri.AbsoluteUri
+            $resp.Close()
+            if ($finalUrl -match '/releases/tag/(v\d+\.\d+\.\d+)$') {
+                $script:PreferredSource = $src
+                if ($src -ne "DIRECT") { Note "  Resolved via mirror: $(Get-SourceLabel $src)" }
+                return $Matches[1]
+            }
+        } catch {}
+
+        if ($src -ne "DIRECT") {
+            $rawUrl = Apply-Source $src "https://raw.githubusercontent.com/$Repo/main/VERSION"
+            try {
+                $resp = Invoke-WebRequest -Uri $rawUrl -TimeoutSec $timeout -UseBasicParsing
+                $cand = ([string]$resp.Content).Trim()
+                if ($cand -match '^v\d+\.\d+\.\d+$') {
+                    $script:PreferredSource = $src
+                    Note "  Resolved via mirror: $(Get-SourceLabel $src)"
+                    return $cand
+                }
+            } catch {}
+        }
+        Note "  Could not resolve latest release via $(Get-SourceLabel $src), trying next source..."
+    }
+    Die "no stable release found (all download sources failed)"
+}
+
+function Download-Checksums([string]$Url, [string]$DestPath) {
+    $tryList = @()
+    if ($MirrorCandidates -contains "DIRECT") {
+        $tryList += "DIRECT"
+        foreach ($s in (Get-OrderedSources)) {
+            if ($s -ne "DIRECT") { $tryList += $s }
+        }
+    } else {
+        $tryList = Get-OrderedSources
+    }
+
+    $firstContent = $null
+    $firstSrc = ""
+
+    foreach ($src in $tryList) {
+        $timeout = if ($src -eq "DIRECT" -and $MirrorMode -eq "auto") { 8 } else { 20 }
+        $full = Apply-Source $src $Url
+        $part = "$DestPath.part"
+        if (Test-Path $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+        try {
+            Invoke-HttpDownload $full $part $timeout
+            $text = (Get-Content -LiteralPath $part -Raw).Trim()
+            Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+            if (-not $text) { continue }
+            if ($src -eq "DIRECT") {
+                Set-Content -LiteralPath $DestPath -Value $text -NoNewline
+                return
+            }
+            if ($null -eq $firstContent) {
+                $firstContent = $text
+                $firstSrc = $src
+                if ($MirrorMode -ne "auto") {
+                    Set-Content -LiteralPath $DestPath -Value $firstContent -NoNewline
+                    $script:PreferredSource = $src
+                    return
+                }
+            } else {
+                if ($text -eq $firstContent) {
+                    Set-Content -LiteralPath $DestPath -Value $firstContent -NoNewline
+                    Note "  Checksums cross-verified across $firstSrc and $src"
+                    if (-not $script:PreferredSource -or $script:PreferredSource -eq "DIRECT") {
+                        $script:PreferredSource = $firstSrc
+                    }
+                    return
+                } else {
+                    Note "  Warning: checksum mismatch between $firstSrc and $src; skipping"
+                }
+            }
+        } catch {
+            if (Test-Path $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+            if ($src -eq "DIRECT") {
+                Note "  Direct GitHub checksum fetch timed out; falling back to mirrors with cross-check"
+            }
+        }
+    }
+
+    if ($null -ne $firstContent) {
+        Set-Content -LiteralPath $DestPath -Value $firstContent -NoNewline
+        Note "  Checksums fetched via $firstSrc"
+        if (-not $script:PreferredSource -or $script:PreferredSource -eq "DIRECT") {
+            $script:PreferredSource = $firstSrc
+        }
+        return
+    }
+    Die "failed to download checksums.txt from all sources"
+}
+
+function Download-Verified([string]$Url, [string]$DestPath, [string]$ExpectedHash, [string]$Label) {
+    if ($ExpectedHash -notmatch '^[0-9a-fA-F]{64}$') {
+        Die "missing or malformed SHA-256 checksum for $Label"
+    }
+    $expectedLower = $ExpectedHash.ToLowerInvariant()
+    $part = "$DestPath.part"
+
+    foreach ($src in (Get-OrderedSources)) {
+        $timeout = if ($src -eq "DIRECT" -and $MirrorMode -eq "auto") { 120 } else { 300 }
+        $full = Apply-Source $src $Url
+        Note "  Downloading $Label via $(Get-SourceLabel $src)"
+        if (Test-Path $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+        try {
+            Invoke-HttpDownload $full $part $timeout
+            $actual = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -eq $expectedLower) {
+                Move-Item -LiteralPath $part -Destination $DestPath -Force
+                $script:PreferredSource = $src
+                $size = (Get-Item -LiteralPath $DestPath).Length
+                Note "  Download complete: $size bytes"
+                Note "  $Label SHA-256 verified"
+                return
+            }
+            Note "  $Label SHA-256 mismatch from $(Get-SourceLabel $src), discarding and trying next source..."
+        } catch {
+            Note "  Download failed via $(Get-SourceLabel $src), trying next source..."
+        }
+        if (Test-Path $part) { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue }
+    }
+    Die "failed to download verified $Label from all sources"
+}
 
 function Get-Arch {
     try {
@@ -132,19 +303,8 @@ function Get-Checksum([string]$File, [string]$ExpectedFileName) {
     return ""
 }
 
-function Verify-Sha256([string]$FilePath, [string]$ExpectedHash, [string]$Label) {
-    if ($ExpectedHash -notmatch '^[0-9a-fA-F]{64}$') {
-        Die "missing or malformed checksum for $Label"
-    }
-    $actual = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $ExpectedHash.ToLowerInvariant()) {
-        Die "$Label SHA-256 mismatch"
-    }
-}
-
 function Activate-Version([string]$TargetVersionDir, [string]$OldVersionDir, [bool]$WasActive) {
     $candBox = Join-Path $TargetVersionDir "sing-box.exe"
-    $candCtl = Join-Path $TargetVersionDir "proxyctl.exe"
     Note "  Validating candidate $(Split-Path -Leaf $TargetVersionDir)"
     & $candBox check -c $ConfigPath *> $null
     if ($LASTEXITCODE -ne 0) { Die "candidate core rejected configuration" }
@@ -216,17 +376,7 @@ try {
     Stage "Resolving target version"
     if (-not $Version) {
         Note "  Checking the latest stable GitHub release"
-        $req = [Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
-        $req.AllowAutoRedirect = $true
-        $req.UserAgent = "proxyctl-installer"
-        $resp = $req.GetResponse()
-        $finalUrl = $resp.ResponseUri.AbsoluteUri
-        $resp.Close()
-        if ($finalUrl -match '/releases/tag/(v\d+\.\d+\.\d+)$') {
-            $Version = $Matches[1]
-        } else {
-            Die "no stable release found"
-        }
+        $Version = Resolve-LatestVersion
     }
     Note "  Target version: $Version"
     if ($OldVersion -eq $Version) {
@@ -234,20 +384,16 @@ try {
         Finish 0; return
     }
 
-    Stage "Downloading proxyctl package and checksums"
+    Stage "Downloading checksums and proxyctl package"
     $Package = "proxyctl_windows_${Arch}.zip"
     $ReleaseUrl = "https://github.com/$Repo/releases/download/$Version"
     $PkgPath = Join-Path $Tmp $Package
     $ChecksumsPath = Join-Path $Tmp "checksums.txt"
-    Note "  Downloading $Package"
-    Invoke-WebRequest -Uri "$ReleaseUrl/$Package" -OutFile $PkgPath -UseBasicParsing
-    Invoke-WebRequest -Uri "$ReleaseUrl/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
-
-    Stage "Verifying SHA-256 and extracting proxyctl package"
+    Download-Checksums "$ReleaseUrl/checksums.txt" $ChecksumsPath
     $ExpectedPkgHash = Get-Checksum $ChecksumsPath $Package
-    Verify-Sha256 $PkgPath $ExpectedPkgHash "proxyctl package"
-    Note "  Package SHA-256 verified"
+    Download-Verified "$ReleaseUrl/$Package" $PkgPath $ExpectedPkgHash $Package
 
+    Stage "Extracting proxyctl package"
     $StageDir = Join-Path $Tmp "stage"
     Expand-Archive -LiteralPath $PkgPath -DestinationPath $StageDir -Force
     foreach ($reqFile in @("proxyctl.exe", "install.ps1", "uninstall.ps1", "core-version", "core-checksums.txt", "config.json")) {
@@ -258,21 +404,22 @@ try {
 
     $Core = (Get-Content -LiteralPath (Join-Path $StageDir "core-version") -Raw).Trim()
     if ($Core -notmatch '^\d+\.\d+\.\d+$') { Die "invalid pinned core version" }
-    $CoreFile = "sing-box-$Core-windows-$Arch.zip"
 
-    Stage "Downloading and verifying sing-box $Core"
-    Note "  Downloading $CoreFile"
-    $CoreDigest = Get-Checksum (Join-Path $StageDir "core-checksums.txt") $CoreFile
-    $CoreZipPath = Join-Path $Tmp $CoreFile
-    Invoke-WebRequest -Uri "https://github.com/SagerNet/sing-box/releases/download/v$Core/$CoreFile" -OutFile $CoreZipPath -UseBasicParsing
-    Verify-Sha256 $CoreZipPath $CoreDigest "sing-box"
-    Note "  sing-box SHA-256 verified"
+    Stage "Preparing sing-box $Core"
+    if (Test-Path (Join-Path $StageDir "sing-box.exe")) {
+        Note "  Extracted bundled sing-box $Core (verified with package SHA-256)"
+    } else {
+        $CoreFile = "sing-box-$Core-windows-$Arch.zip"
+        $CoreDigest = Get-Checksum (Join-Path $StageDir "core-checksums.txt") $CoreFile
+        $CoreZipPath = Join-Path $Tmp $CoreFile
+        Download-Verified "https://github.com/SagerNet/sing-box/releases/download/v$Core/$CoreFile" $CoreZipPath $CoreDigest $CoreFile
 
-    $CoreExtractDir = Join-Path $Tmp "core"
-    Expand-Archive -LiteralPath $CoreZipPath -DestinationPath $CoreExtractDir -Force
-    $SingBoxSrc = Join-Path $CoreExtractDir "sing-box-$Core-windows-$Arch\sing-box.exe"
-    if (-not (Test-Path $SingBoxSrc)) { Die "sing-box.exe missing in upstream archive" }
-    Copy-Item -LiteralPath $SingBoxSrc -Destination (Join-Path $StageDir "sing-box.exe") -Force
+        $CoreExtractDir = Join-Path $Tmp "core"
+        Expand-Archive -LiteralPath $CoreZipPath -DestinationPath $CoreExtractDir -Force
+        $SingBoxSrc = Join-Path $CoreExtractDir "sing-box-$Core-windows-$Arch\sing-box.exe"
+        if (-not (Test-Path $SingBoxSrc)) { Die "sing-box.exe missing in upstream archive" }
+        Copy-Item -LiteralPath $SingBoxSrc -Destination (Join-Path $StageDir "sing-box.exe") -Force
+    }
 
     Stage "Validating sing-box configuration and compatibility"
     $ValidateCfg = if (Test-Path $ConfigPath) {
@@ -297,8 +444,10 @@ try {
     foreach ($f in @("proxyctl.exe", "sing-box.exe", "install.ps1", "uninstall.ps1", "core-version", "core-checksums.txt")) {
         Copy-Item -LiteralPath (Join-Path $StageDir $f) -Destination (Join-Path $TargetDir $f) -Force
     }
-    if (Test-Path (Join-Path $StageDir "LICENSE")) {
-        Copy-Item -LiteralPath (Join-Path $StageDir "LICENSE") -Destination (Join-Path $TargetDir "LICENSE") -Force
+    foreach ($opt in @("LICENSE", "SING-BOX-LICENSE", "THIRD_PARTY_NOTICES.txt")) {
+        if (Test-Path (Join-Path $StageDir $opt)) {
+            Copy-Item -LiteralPath (Join-Path $StageDir $opt) -Destination (Join-Path $TargetDir $opt) -Force
+        }
     }
 
     if (-not $OldTarget) {

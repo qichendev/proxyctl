@@ -260,6 +260,11 @@ func RunLifecycleScript(action string, args []string) error {
 				extra = append(extra, "-Version", args[i+1])
 				i++
 			}
+		case "--mirror":
+			if i+1 < len(args) {
+				extra = append(extra, "-Mirror", args[i+1])
+				i++
+			}
 		case "--quiet":
 			extra = append(extra, "-Quiet")
 		case "--purge":

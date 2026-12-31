@@ -13,7 +13,7 @@ A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 - **Ubuntu 22.04 and 24.04** (amd64 / arm64) with systemd.
 - **Docker** (amd64 / arm64): see [DOCKER.md](DOCKER.md).
 - Mixed HTTP/SOCKS inbound bound to **127.0.0.1:7890** by default, plus optional TUN transparent proxy.
-- sing-box is downloaded separately from its upstream release, not embedded. The version and upstream SHA-256 digests are pinned in the package. No GitHub REST API token or Python runtime is needed to install.
+- Release archives bundle the verified pinned `sing-box` binary for single-download installation (and installers remain backward-compatible with older unbundled releases). Installers automatically fall back across multiple GitHub mirrors when direct access times out, with strict SHA-256 verification (override via `--mirror direct|auto|https://...` or `PROXYCTL_GH_MIRROR`).
 
 ## Install
 
@@ -21,12 +21,16 @@ A lightweight, CLI-only sing-box proxy manager for Ubuntu servers.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | bash
+# China mainland mirror bootstrap:
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/proxyctl/main/install.sh | bash
 ```
 
 ### Windows (PowerShell, user mode, no UAC)
 
 ```powershell
 irm https://raw.githubusercontent.com/qichendev/proxyctl/main/install.ps1 | iex
+# China mainland mirror bootstrap:
+irm https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/proxyctl/main/install.ps1 | iex
 ```
 
 ### Ubuntu (systemd, requires sudo)

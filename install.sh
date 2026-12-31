@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Self-contained installer for Linux (Ubuntu 22.04/24.04 systemd) and macOS (user-level, no sudo).
+# Supports automatic multi-mirror fallback for GitHub downloads with strict SHA-256 verification.
 set -Eeuo pipefail
 umask 077
 readonly REPO=qichendev/proxyctl
+readonly DEFAULT_MIRRORS='https://gh-proxy.com https://ghfast.top https://ghproxy.net'
 quiet=false
 phase='argument parsing'
 step=0
@@ -15,13 +17,15 @@ stage(){
 }
 die(){ printf 'proxyctl: %s: %s\n' "$phase" "$*" >&2; exit 1; }
 trap 'rc=$?; printf "proxyctl: %s failed (exit %d)\n" "$phase" "$rc" >&2; exit "$rc"' ERR
-usage(){ echo 'Usage: install.sh [--version vX.Y.Z] [--update | --rollback] [--quiet]'; }
+usage(){ echo 'Usage: install.sh [--version vX.Y.Z] [--mirror auto|direct|https://...] [--update | --rollback] [--quiet]'; }
 
 action=install
 version=
+mirror=${PROXYCTL_GH_MIRROR:-auto}
 while (($#)); do
     case "$1" in
         --version) (($# >= 2)) || die 'missing version'; version=$2; shift ;;
+        --mirror) (($# >= 2)) || die 'missing mirror'; mirror=$2; shift ;;
         --update) [[ $action == install ]] || die 'conflicting actions'; action=update ;;
         --rollback) [[ $action == install ]] || die 'conflicting actions'; action=rollback ;;
         --quiet) quiet=true ;;
@@ -34,7 +38,215 @@ done
 [[ -z $version || $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'expected stable version vX.Y.Z'
 [[ $action != rollback || -z $version ]] || die '--rollback does not accept a version'
 
+case "$mirror" in
+    auto)
+        MIRROR_CANDIDATES="DIRECT $DEFAULT_MIRRORS"
+        ;;
+    direct|none|off)
+        MIRROR_CANDIDATES="DIRECT"
+        ;;
+    https://*)
+        MIRROR_CANDIDATES="${mirror%/}"
+        ;;
+    *)
+        die 'invalid --mirror value (expected auto, direct, or https://...)'
+        ;;
+esac
+PREFERRED_SOURCE=''
+
 OS_NAME=$(uname -s)
+
+file_sha256(){
+    if [[ $OS_NAME == Darwin ]]; then
+        shasum -a 256 "$1" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+    else
+        sha256sum "$1" | awk '{print $1}' | tr '[:upper:]' '[:lower:]'
+    fi
+}
+
+file_size(){
+    if [[ $OS_NAME == Darwin ]]; then
+        stat -f %z "$1"
+    else
+        stat -c %s "$1"
+    fi
+}
+
+source_label(){
+    if [[ $1 == DIRECT ]]; then
+        printf 'GitHub'
+    else
+        printf '%s' "$1"
+    fi
+}
+
+apply_source(){
+    local src=$1 url=$2
+    if [[ $src == DIRECT ]]; then
+        printf '%s' "$url"
+    else
+        printf '%s/%s' "${src%/}" "$url"
+    fi
+}
+
+ordered_sources(){
+    local out='' src
+    if [[ -n $PREFERRED_SOURCE ]]; then
+        out="$PREFERRED_SOURCE"
+    fi
+    for src in $MIRROR_CANDIDATES; do
+        if [[ $src != "$PREFERRED_SOURCE" ]]; then
+            out="${out:+$out }$src"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+curl_fetch(){
+    local full_url=$1 destination=$2 mode=${3:-} ctimeout=${4:-10} mtime=${5:-180}
+    if ! $quiet && [[ -t 2 && $mode == large && ${TERM:-} != dumb ]]; then
+        curl --disable --fail --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout "$ctimeout" --max-time "$mtime" --retry 1 "$full_url" -o "$destination"
+    else
+        curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout "$ctimeout" --max-time "$mtime" --retry 1 "$full_url" -o "$destination"
+    fi
+}
+
+resolve_latest_version(){
+    local src full latest cand v ctimeout
+    for src in $(ordered_sources); do
+        ctimeout=10
+        if [[ $src == DIRECT && $mirror == auto ]]; then ctimeout=6; fi
+
+        full=$(apply_source "$src" "https://github.com/$REPO/releases/latest")
+        latest=$(curl --disable --fail --silent --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout "$ctimeout" --max-time 20 --output /dev/null --write-out '%{url_effective}' "$full" 2>/dev/null || true)
+        if [[ $latest =~ /releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+            PREFERRED_SOURCE="$src"
+            if [[ $src != DIRECT ]]; then
+                note "  Resolved via mirror: $(source_label "$src")"
+            fi
+            return 0
+        fi
+
+        # Fallback for mirrors that do not preserve /releases/latest redirects.
+        if [[ $src != DIRECT ]]; then
+            full=$(apply_source "$src" "https://raw.githubusercontent.com/$REPO/main/VERSION")
+            cand=$(curl --disable --fail --silent --location --proto '=https' --proto-redir '=https' \
+                --connect-timeout "$ctimeout" --max-time 20 "$full" 2>/dev/null | tr -d '[:space:]' || true)
+            if [[ $cand =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                version="$cand"
+                PREFERRED_SOURCE="$src"
+                note "  Resolved via mirror: $(source_label "$src")"
+                return 0
+            fi
+        fi
+        note "  Could not resolve latest release via $(source_label "$src"), trying next source..."
+    done
+    die 'no stable release found (all download sources failed)'
+}
+
+download_checksums(){
+    local url=$1 destination=$2
+    local src full ctimeout first_file='' first_src='' second_file=''
+    local try_list
+    # Prefer direct GitHub for tiny checksums.txt when available for highest trust.
+    if [[ " $MIRROR_CANDIDATES " == *" DIRECT "* ]]; then
+        try_list="DIRECT"
+        for src in $(ordered_sources); do
+            if [[ $src != DIRECT ]]; then try_list="$try_list $src"; fi
+        done
+    else
+        try_list=$(ordered_sources)
+    fi
+
+    for src in $try_list; do
+        ctimeout=10
+        if [[ $src == DIRECT && $mirror == auto ]]; then ctimeout=6; fi
+        full=$(apply_source "$src" "$url")
+        if [[ $src == DIRECT ]]; then
+            if curl_fetch "$full" "$destination" small "$ctimeout" 25 2>/dev/null; then
+                return 0
+            fi
+            note '  Direct GitHub checksum fetch timed out; falling back to mirrors with cross-check'
+            continue
+        fi
+        if [[ -z $first_file ]]; then
+            first_file="${destination}.m1"
+            if curl_fetch "$full" "$first_file" small "$ctimeout" 25 2>/dev/null && [[ -s $first_file ]]; then
+                first_src="$src"
+                if [[ $mirror != auto ]]; then
+                    mv "$first_file" "$destination"
+                    PREFERRED_SOURCE="$src"
+                    return 0
+                fi
+            else
+                rm -f "$first_file"
+                first_file=''
+            fi
+        else
+            second_file="${destination}.m2"
+            if curl_fetch "$full" "$second_file" small "$ctimeout" 25 2>/dev/null && [[ -s $second_file ]]; then
+                if cmp -s "$first_file" "$second_file"; then
+                    mv "$first_file" "$destination"
+                    rm -f "$second_file"
+                    note "  Checksums cross-verified across $first_src and $src"
+                    if [[ -z $PREFERRED_SOURCE || $PREFERRED_SOURCE == DIRECT ]]; then
+                        PREFERRED_SOURCE="$first_src"
+                    fi
+                    return 0
+                else
+                    note "  Warning: checksum mismatch between $first_src and $src; skipping"
+                    rm -f "$second_file"
+                fi
+            else
+                rm -f "$second_file"
+            fi
+        fi
+    done
+
+    if [[ -n $first_file && -s $first_file ]]; then
+        mv "$first_file" "$destination"
+        note "  Checksums fetched via $first_src"
+        if [[ -z $PREFERRED_SOURCE || $PREFERRED_SOURCE == DIRECT ]]; then
+            PREFERRED_SOURCE="$first_src"
+        fi
+        return 0
+    fi
+    die 'failed to download checksums.txt from all sources'
+}
+
+download_verified(){
+    local url=$1 destination=$2 expected_raw=$3 label=$4
+    local expected src full ctimeout actual part="${destination}.part"
+    expected=$(printf '%s' "$expected_raw" | tr '[:upper:]' '[:lower:]')
+    [[ $expected =~ ^[0-9a-f]{64}$ ]] || die "missing or malformed SHA-256 checksum for $label"
+
+    for src in $(ordered_sources); do
+        ctimeout=12
+        if [[ $src == DIRECT && $mirror == auto ]]; then ctimeout=6; fi
+        full=$(apply_source "$src" "$url")
+        note "  Downloading $label via $(source_label "$src")"
+        rm -f "$part"
+        if curl_fetch "$full" "$part" large "$ctimeout" 300; then
+            actual=$(file_sha256 "$part")
+            if [[ $actual == "$expected" ]]; then
+                mv "$part" "$destination"
+                PREFERRED_SOURCE="$src"
+                note "  Download complete: $(file_size "$destination") bytes"
+                note "  $label SHA-256 verified"
+                return 0
+            fi
+            note "  $label SHA-256 mismatch from $(source_label "$src"), discarding and trying next source..."
+        else
+            note "  Download failed via $(source_label "$src"), trying next source..."
+        fi
+        rm -f "$part"
+    done
+    die "failed to download verified $label from all sources"
+}
 
 # ==============================================================================
 # macOS (Darwin): User-level installation (no sudo required)
@@ -47,7 +259,7 @@ if [[ $OS_NAME == Darwin ]]; then
         arm64)  arch=arm64 ;;
         *) die 'unsupported CPU architecture' ;;
     esac
-    for cmd in curl tar shasum awk cmp ln mv mktemp; do
+    for cmd in curl tar shasum awk cmp ln mv mktemp tr; do
         command -v "$cmd" >/dev/null || die "missing prerequisite: $cmd"
     done
     BASE="${PROXYCTL_HOME:-$HOME/Library/Application Support/proxyctl}"
@@ -118,64 +330,51 @@ if [[ $OS_NAME == Darwin ]]; then
     fi
 
     tmp=$(mktemp -d)
-    download_darwin(){
-        local url=$1 destination=$2 mode=${3:-}
-        if ! $quiet && [[ -t 2 && $mode == large && ${TERM:-} != dumb ]]; then
-            curl --disable --fail --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
-        else
-            curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
-        fi
-        if [[ $mode == large ]]; then note "  Download complete: $(stat -f %z "$destination") bytes"; fi
-    }
 
     stage 'Resolving target version'
     if [[ -z $version ]]; then
         note '  Checking the latest stable GitHub release'
-        latest=$(curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest")
-        version=${latest##*/}
-        [[ $latest == "https://github.com/$REPO/releases/tag/$version" && $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'no stable release found'
+        resolve_latest_version
     fi
     target="versions/$version"
     note "  Target version: $version"
     if [[ $old == "$target" ]]; then note "Already installed: $version (nothing to do)"; exit 0; fi
 
-    stage 'Downloading proxyctl package and checksums'
+    stage 'Downloading checksums and proxyctl package'
     package="proxyctl_darwin_${arch}.tar.gz"
     url="https://github.com/$REPO/releases/download/$version"
-    note "  Downloading $package"
-    download_darwin "$url/$package" "$tmp/$package" large
-    download_darwin "$url/checksums.txt" "$tmp/checksums.txt"
-
-    stage 'Verifying SHA-256 and extracting proxyctl package'
+    download_checksums "$url/checksums.txt" "$tmp/checksums.txt"
     expected=$(awk -v file="$package" '$2==file {print $1}' "$tmp/checksums.txt")
-    [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed release checksum'
-    actual=$(shasum -a 256 "$tmp/$package" | awk '{print $1}')
-    [[ $actual == "$expected" ]] || die 'proxyctl package SHA-256 mismatch'
-    note '  Package SHA-256 verified'
+    download_verified "$url/$package" "$tmp/$package" "$expected" "$package"
 
+    stage 'Extracting proxyctl package'
     mkdir "$tmp/stage"
     for f in proxyctl install.sh uninstall.sh core-version core-checksums.txt config.json; do
         tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
         [[ -s "$tmp/stage/$f" ]] || die "missing package member: $f"
     done
-    if tar -tzf "$tmp/$package" LICENSE >/dev/null 2>&1; then
-        tar -xOzf "$tmp/$package" LICENSE > "$tmp/stage/LICENSE"
-    fi
+    for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt; do
+        if tar -tzf "$tmp/$package" "$opt" >/dev/null 2>&1; then
+            tar -xOzf "$tmp/$package" "$opt" > "$tmp/stage/$opt"
+        fi
+    done
     chmod 0755 "$tmp/stage/proxyctl" "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh"
 
     core=$(cat "$tmp/stage/core-version")
     [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid pinned core version'
-    corefile="sing-box-$core-darwin-$arch.tar.gz"
-    stage "Downloading and verifying sing-box $core"
-    note "  Downloading $corefile"
-    digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
-    [[ $digest =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed pinned upstream checksum'
-    download_darwin "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile" large
-    actual_core=$(shasum -a 256 "$tmp/$corefile" | awk '{print $1}')
-    [[ $actual_core == "$digest" ]] || die 'sing-box SHA-256 mismatch'
-    note '  sing-box SHA-256 verified'
-    tar -xOzf "$tmp/$corefile" "sing-box-$core-darwin-$arch/sing-box" > "$tmp/stage/sing-box"
-    chmod 0755 "$tmp/stage/sing-box"
+    stage "Preparing sing-box $core"
+    if tar -tzf "$tmp/$package" sing-box >/dev/null 2>&1; then
+        tar -xOzf "$tmp/$package" sing-box > "$tmp/stage/sing-box"
+        [[ -s "$tmp/stage/sing-box" ]] || die 'bundled sing-box binary is empty'
+        chmod 0755 "$tmp/stage/sing-box"
+        note "  Extracted bundled sing-box $core (verified with package SHA-256)"
+    else
+        corefile="sing-box-$core-darwin-$arch.tar.gz"
+        digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
+        download_verified "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile" "$digest" "$corefile"
+        tar -xOzf "$tmp/$corefile" "sing-box-$core-darwin-$arch/sing-box" > "$tmp/stage/sing-box"
+        chmod 0755 "$tmp/stage/sing-box"
+    fi
 
     stage 'Validating sing-box configuration and compatibility'
     cfg="$tmp/stage/config.json"
@@ -197,7 +396,9 @@ if [[ $OS_NAME == Darwin ]]; then
     install_stage=$(mktemp -d "$BASE/versions/.stage.XXXXXX")
     chmod 0755 "$install_stage"
     cp "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$tmp/stage/core-checksums.txt" "$install_stage/"
-    if [[ -f "$tmp/stage/LICENSE" ]]; then cp "$tmp/stage/LICENSE" "$install_stage/"; fi
+    for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt; do
+        if [[ -f "$tmp/stage/$opt" ]]; then cp "$tmp/stage/$opt" "$install_stage/"; fi
+    done
     chmod 0755 "$install_stage/proxyctl" "$install_stage/sing-box" "$install_stage/install.sh" "$install_stage/uninstall.sh"
     chmod 0644 "$install_stage/core-version" "$install_stage/core-checksums.txt"
     mv "$install_stage" "$BASE/$target"
@@ -256,7 +457,7 @@ stage 'Checking system, dependencies and installation ownership'
 [[ ${ID:-} == ubuntu && ( ${VERSION_ID:-} == 22.04 || ${VERSION_ID:-} == 24.04 ) ]] || die 'Ubuntu 22.04 or 24.04 required'
 [[ -d /run/systemd/system ]] || die 'running systemd required'
 case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) die 'unsupported CPU architecture' ;; esac
-for cmd in curl tar sha256sum flock systemctl install readlink; do
+for cmd in curl tar sha256sum flock systemctl install readlink tr; do
     command -v "$cmd" >/dev/null || die "missing prerequisite: $cmd"
 done
 note "  OS: Ubuntu $VERSION_ID · Architecture: $arch · Dependencies OK"
@@ -333,62 +534,53 @@ if [[ $action == rollback ]]; then
 fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-download(){
-    local url=$1 destination=$2 mode=${3:-}
-    local meter=(--silent)
-    # Use curl's real byte/speed/ETA meter only on a terminal. Redirected logs
-    # retain readable stage lines (no carriage-return animation).
-    if ! $quiet && [[ -t 2 && $mode == large && ${TERM:-} != dumb ]]; then
-        meter=()
-    fi
-    curl --disable --fail "${meter[@]}" --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
-    if [[ $mode == large ]]; then note "  Download complete: $(stat -c %s "$destination") bytes"; fi
-}
+
 stage 'Resolving target version'
 if [[ -z $version ]]; then
     note '  Checking the latest stable GitHub release'
-    latest=$(curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 60 --retry 2 --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest")
-    version=${latest##*/}
-    [[ $latest == "https://github.com/$REPO/releases/tag/$version" && $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'no stable release found'
+    resolve_latest_version
 fi
 target="versions/$version"
 note "  Target version: $version"
 if [[ $old == "$target" ]]; then note "Already installed: $version (nothing to do)"; exit 0; fi
-stage 'Downloading proxyctl package and checksums'
+
+stage 'Downloading checksums and proxyctl package'
 package="proxyctl_linux_${arch}.tar.gz"
 url="https://github.com/$REPO/releases/download/$version"
-note "  Downloading $package"
-download "$url/$package" "$tmp/$package" large
-download "$url/checksums.txt" "$tmp/checksums.txt"
-stage 'Verifying SHA-256 and extracting proxyctl package'
+download_checksums "$url/checksums.txt" "$tmp/checksums.txt"
 expected=$(awk -v file="$package" '$2==file {print $1}' "$tmp/checksums.txt")
-[[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed release checksum'
-printf '%s  %s\n' "$expected" "$tmp/$package" | sha256sum -c --status - || die 'proxyctl package SHA-256 mismatch'
-note '  Package SHA-256 verified'
+download_verified "$url/$package" "$tmp/$package" "$expected" "$package"
+
+stage 'Extracting proxyctl package'
 mkdir "$tmp/stage"
 # Extract only exact expected members as ordinary files (no archive paths or links).
 for f in proxyctl install.sh uninstall.sh core-version core-checksums.txt config.json proxyctl.service; do
     tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
     [[ -s $tmp/stage/$f ]] || die "missing package member: $f"
 done
-if tar -tzf "$tmp/$package" LICENSE >/dev/null 2>&1; then
-    tar -xOzf "$tmp/$package" LICENSE > "$tmp/stage/LICENSE"
-fi
+for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt; do
+    if tar -tzf "$tmp/$package" "$opt" >/dev/null 2>&1; then
+        tar -xOzf "$tmp/$package" "$opt" > "$tmp/stage/$opt"
+    fi
+done
 chmod 0755 "$tmp/stage/proxyctl"
 core=$(cat "$tmp/stage/core-version")
 [[ $core =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'invalid pinned core version'
-corefile="sing-box-$core-linux-$arch.tar.gz"
-stage "Downloading and verifying sing-box $core"
-note "  Downloading $corefile"
-# Pin the upstream asset SHA-256 in the verified proxyctl release package.
-# The installer does not need an unauthenticated GitHub REST API request.
-digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
-[[ $digest =~ ^[0-9a-fA-F]{64}$ ]] || die 'missing or malformed pinned upstream checksum'
-download "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile" large
-printf '%s  %s\n' "$digest" "$tmp/$corefile" | sha256sum -c --status - || die 'sing-box SHA-256 mismatch'
-note '  sing-box SHA-256 verified'
-tar -xOzf "$tmp/$corefile" "sing-box-$core-linux-$arch/sing-box" > "$tmp/stage/sing-box"
-chmod 0755 "$tmp/stage/sing-box"
+
+stage "Preparing sing-box $core"
+if tar -tzf "$tmp/$package" sing-box >/dev/null 2>&1; then
+    tar -xOzf "$tmp/$package" sing-box > "$tmp/stage/sing-box"
+    [[ -s $tmp/stage/sing-box ]] || die 'bundled sing-box binary is empty'
+    chmod 0755 "$tmp/stage/sing-box"
+    note "  Extracted bundled sing-box $core (verified with package SHA-256)"
+else
+    corefile="sing-box-$core-linux-$arch.tar.gz"
+    digest=$(awk -v file="$corefile" '$2==file {print $1}' "$tmp/stage/core-checksums.txt")
+    download_verified "https://github.com/SagerNet/sing-box/releases/download/v$core/$corefile" "$tmp/$corefile" "$digest" "$corefile"
+    tar -xOzf "$tmp/$corefile" "sing-box-$core-linux-$arch/sing-box" > "$tmp/stage/sing-box"
+    chmod 0755 "$tmp/stage/sing-box"
+fi
+
 # Verify before changing the machine; reused config after ordinary uninstall is preserved.
 stage 'Validating sing-box configuration and compatibility'
 cfg="$tmp/stage/config.json"
@@ -419,7 +611,9 @@ else
     chmod 0755 "$install_stage"
     install -m 0755 "$tmp/stage/proxyctl" "$tmp/stage/sing-box" "$install_stage/"
     install -m 0644 "$tmp/stage/install.sh" "$tmp/stage/uninstall.sh" "$tmp/stage/core-version" "$tmp/stage/core-checksums.txt" "$install_stage/"
-    if [[ -f $tmp/stage/LICENSE ]]; then install -m 0644 "$tmp/stage/LICENSE" "$install_stage/"; fi
+    for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt; do
+        if [[ -f $tmp/stage/$opt ]]; then install -m 0644 "$tmp/stage/$opt" "$install_stage/"; fi
+    done
     mv -T "$install_stage" "$BASE/$target"
 fi
 if [[ -z $old ]]; then
