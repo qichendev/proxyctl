@@ -1,18 +1,85 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/qichendev/proxyctl/internal/manager"
 )
+
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+type coreTracker struct {
+	mu          sync.Mutex
+	running     bool
+	lastError   string
+	capturedErr string
+}
+
+func (t *coreTracker) resetForStart() {
+	t.mu.Lock()
+	t.running = true
+	t.lastError = ""
+	t.capturedErr = ""
+	t.mu.Unlock()
+}
+
+func (t *coreTracker) observeLine(raw string) {
+	line := strings.TrimSpace(ansiRe.ReplaceAllString(raw, ""))
+	if line == "" {
+		return
+	}
+	if idx := strings.Index(line, "FATAL"); idx >= 0 {
+		msg := strings.TrimSpace(line[idx:])
+		if pos := strings.Index(msg, "] "); pos >= 0 {
+			msg = strings.TrimSpace(msg[pos+2:])
+		}
+		t.mu.Lock()
+		t.capturedErr = msg
+		t.mu.Unlock()
+		return
+	}
+	if idx := strings.Index(line, "ERROR"); idx >= 0 {
+		msg := strings.TrimSpace(line[idx:])
+		if pos := strings.Index(msg, "] "); pos >= 0 {
+			msg = strings.TrimSpace(msg[pos+2:])
+		}
+		t.mu.Lock()
+		if t.capturedErr == "" {
+			t.capturedErr = msg
+		}
+		t.mu.Unlock()
+	}
+}
+
+func (t *coreTracker) markExited(exitErr error) {
+	t.mu.Lock()
+	t.running = false
+	if t.capturedErr != "" {
+		t.lastError = t.capturedErr
+	} else if exitErr != nil {
+		t.lastError = exitErr.Error()
+	} else {
+		t.lastError = "sing-box exited unexpectedly"
+	}
+	t.mu.Unlock()
+}
+
+func (t *coreTracker) status() (bool, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.running, t.lastError
+}
 
 func coreBinary(c manager.Config) string {
 	if c.TunEnabled() && manager.IsDockerRuntime() && !manager.IsElevated() {
@@ -42,23 +109,64 @@ func openLogOutput(path string) (*os.File, io.Writer, error) {
 	return f, f, nil
 }
 
-func startSingBox(out io.Writer) (*exec.Cmd, chan error, error) {
+func startSingBox(out io.Writer, tracker *coreTracker) (*exec.Cmd, chan error, error) {
 	cfgPath := manager.ConfigPath()
 	c, err := manager.Load(cfgPath)
 	if err != nil {
+		tracker.markExited(err)
 		return nil, nil, err
 	}
 	bin := coreBinary(c)
 	cmd := exec.Command(bin, "run", "-c", cfgPath)
 	cmd.Dir = manager.ConfigDir()
-	cmd.Stdout = out
-	cmd.Stderr = out
 	manager.PrepareChild(cmd)
+
+	pr, pw, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		cmd.Stdout = out
+		cmd.Stderr = out
+	} else {
+		cmd.Stdout = pw
+		cmd.Stderr = pw
+	}
+
+	tracker.resetForStart()
 	if err := cmd.Start(); err != nil {
+		if pipeErr == nil {
+			pw.Close()
+			pr.Close()
+		}
+		tracker.markExited(err)
 		return nil, nil, err
 	}
+	if pipeErr == nil {
+		pw.Close()
+	}
+
+	scanDone := make(chan struct{})
+	if pipeErr == nil {
+		go func() {
+			defer close(scanDone)
+			defer pr.Close()
+			sc := bufio.NewScanner(pr)
+			sc.Buffer(make([]byte, 0, 16*1024), 512*1024)
+			for sc.Scan() {
+				line := sc.Text()
+				tracker.observeLine(line)
+				_, _ = fmt.Fprintln(out, line)
+			}
+		}()
+	} else {
+		close(scanDone)
+	}
+
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() {
+		waitErr := cmd.Wait()
+		<-scanDone
+		tracker.markExited(waitErr)
+		done <- waitErr
+	}()
 	return cmd, done, nil
 }
 
@@ -156,10 +264,12 @@ func serve(args []string) error {
 	manager.ChownToConfigOwner(pidPath)
 	defer os.Remove(pidPath)
 
+	tracker := &coreTracker{}
 	reloadReq := make(chan chan error, 2)
 	stopReq := make(chan struct{}, 1)
 
 	stopControl, err := manager.StartControlServer(
+		tracker.status,
 		func() error {
 			res := make(chan error, 1)
 			reloadReq <- res
@@ -221,9 +331,11 @@ func serve(args []string) error {
 	defer signal.Stop(sigHup)
 	defer signal.Stop(sigTerm)
 
-	cmd, done, err := startSingBox(logOut)
+	cmd, done, err := startSingBox(logOut, tracker)
 	if err != nil {
-		return err
+		fmt.Fprintln(logOut, "proxyctl serve: failed to start sing-box:", err)
+		cmd, done = nil, make(chan error, 1)
+		done <- err
 	}
 
 	doReload := func() error {
@@ -233,7 +345,7 @@ func serve(args []string) error {
 		}
 		fmt.Fprintln(logOut, "proxyctl serve: reloading sing-box")
 		manager.StopChild(cmd, done, 5*time.Second)
-		nextCmd, nextDone, err := startSingBox(logOut)
+		nextCmd, nextDone, err := startSingBox(logOut, tracker)
 		if err != nil {
 			fmt.Fprintln(logOut, "proxyctl serve: reload start failed:", err)
 			cmd, done = nil, make(chan error, 1)
@@ -273,7 +385,7 @@ func serve(args []string) error {
 			case <-sigHup:
 			case <-time.After(2 * time.Second):
 			}
-			nextCmd, nextDone, err := startSingBox(logOut)
+			nextCmd, nextDone, err := startSingBox(logOut, tracker)
 			if err != nil {
 				fmt.Fprintln(logOut, "proxyctl serve: restart failed:", err)
 				cmd, done = nil, make(chan error, 1)

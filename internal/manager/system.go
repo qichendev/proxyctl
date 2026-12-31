@@ -81,8 +81,45 @@ func Healthy() error {
 
 func HealthyTimeout(timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	if IsUserRuntime() {
+		cfg, cfgErr := Load(ConfigPath())
+		var lastObservedErr string
+		for time.Now().Before(deadline) {
+			st, ok := ControlHealth()
+			if ok {
+				if !st.CoreRunning && st.LastError != "" {
+					return fmt.Errorf("sing-box failed to start: %s", EnrichStartupError(st.LastError))
+				}
+				if st.LastError != "" {
+					lastObservedErr = st.LastError
+				}
+				if st.CoreRunning {
+					c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), 300*time.Millisecond)
+					if err == nil {
+						c.Close()
+						// Verify proxyctl's own authenticated Clash API so another app on port 7890 cannot spoof readiness.
+						if cfgErr != nil {
+							return nil
+						}
+						if _, apiErr := CurrentNode(cfg); apiErr == nil {
+							return nil
+						}
+					}
+				}
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if st, ok := ControlHealth(); ok && st.LastError != "" {
+			return fmt.Errorf("sing-box failed to start: %s", EnrichStartupError(st.LastError))
+		}
+		if lastObservedErr != "" {
+			return fmt.Errorf("sing-box failed to start: %s", EnrichStartupError(lastObservedErr))
+		}
+		return errors.New("service did not become ready; inspect 'proxyctl logs'")
+	}
+
 	for time.Now().Before(deadline) {
-		active := IsDockerRuntime() || IsUserRuntime() || Query("is-active") == "active"
+		active := IsDockerRuntime() || Query("is-active") == "active"
 		if active {
 			c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), 300*time.Millisecond)
 			if err == nil {

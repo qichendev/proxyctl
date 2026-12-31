@@ -18,10 +18,12 @@ import (
 
 // ControlState describes the running proxyctl serve loopback control endpoint.
 type ControlState struct {
-	Addr     string `json:"addr"`
-	Token    string `json:"token"`
-	PID      int    `json:"pid"`
-	Elevated bool   `json:"elevated"`
+	Addr        string `json:"addr"`
+	Token       string `json:"token"`
+	PID         int    `json:"pid"`
+	Elevated    bool   `json:"elevated"`
+	CoreRunning bool   `json:"core_running,omitempty"`
+	LastError   string `json:"last_error,omitempty"`
 }
 
 func newControlToken() (string, error) {
@@ -101,15 +103,19 @@ func ControlHealth() (ControlState, bool) {
 		return ControlState{}, false
 	}
 	var live struct {
-		OK       bool `json:"ok"`
-		PID      int  `json:"pid"`
-		Elevated bool `json:"elevated"`
+		OK          bool   `json:"ok"`
+		PID         int    `json:"pid"`
+		Elevated    bool   `json:"elevated"`
+		CoreRunning bool   `json:"core_running"`
+		LastError   string `json:"last_error"`
 	}
 	if json.Unmarshal(body, &live) == nil && live.OK {
 		if live.PID > 0 {
 			st.PID = live.PID
 		}
 		st.Elevated = live.Elevated
+		st.CoreRunning = live.CoreRunning
+		st.LastError = live.LastError
 		return st, true
 	}
 	return st, true
@@ -144,7 +150,7 @@ func ControlStop() error {
 }
 
 // StartControlServer starts an authenticated loopback HTTP control server on an ephemeral port.
-func StartControlServer(onReload func() error, onStop func()) (func(), error) {
+func StartControlServer(onHealth func() (bool, string), onReload func() error, onStop func()) (func(), error) {
 	token, err := newControlToken()
 	if err != nil {
 		return nil, err
@@ -176,11 +182,17 @@ func StartControlServer(onReload func() error, onStop func()) (func(), error) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		coreRunning, lastErr := true, ""
+		if onHealth != nil {
+			coreRunning, lastErr = onHealth()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":       true,
-			"pid":      os.Getpid(),
-			"elevated": elevated,
+			"ok":           true,
+			"pid":          os.Getpid(),
+			"elevated":     elevated,
+			"core_running": coreRunning,
+			"last_error":   lastErr,
 		})
 	})
 	mux.HandleFunc("/reload", func(w http.ResponseWriter, r *http.Request) {

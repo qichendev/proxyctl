@@ -5,7 +5,6 @@ package manager
 import (
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,13 +38,11 @@ func Query(arg string) string {
 		}
 		return "disabled"
 	default:
-		if _, ok := ControlHealth(); ok {
-			return "active"
-		}
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), 500*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return "active"
+		if st, ok := ControlHealth(); ok {
+			if st.CoreRunning {
+				return "active"
+			}
+			return "failed"
 		}
 		return "inactive"
 	}
@@ -54,6 +51,11 @@ func Query(arg string) string {
 func StartServe(elevated bool) error {
 	if err := EnsureUserFiles(); err != nil {
 		return err
+	}
+	if cfg, err := Load(ConfigPath()); err == nil {
+		if err := CheckPortsAvailable(cfg); err != nil {
+			return err
+		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -78,7 +80,11 @@ func StartServe(elevated bool) error {
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("administrator elevation failed or cancelled: %w", err)
 		}
-		return HealthyTimeout(20 * time.Second)
+		if err := HealthyTimeout(20 * time.Second); err != nil {
+			_ = ServiceStop()
+			return err
+		}
+		return nil
 	}
 
 	cmd := exec.Command(exe, "serve", "--home", homeDir, "--log-file", logPath)
@@ -87,12 +93,16 @@ func StartServe(elevated bool) error {
 		return err
 	}
 	_ = cmd.Process.Release()
-	return HealthyTimeout(10 * time.Second)
+	if err := HealthyTimeout(10 * time.Second); err != nil {
+		_ = ServiceStop()
+		return err
+	}
+	return nil
 }
 
 func ServiceStart(tun bool) error {
 	if st, ok := ControlHealth(); ok {
-		if st.Elevated == tun {
+		if st.Elevated == tun && st.CoreRunning {
 			return Healthy()
 		}
 		if err := ServiceStop(); err != nil {
@@ -103,7 +113,8 @@ func ServiceStart(tun bool) error {
 }
 
 func ServiceStop() error {
-	if _, ok := ControlHealth(); !ok {
+	st, ok := ControlHealth()
+	if !ok {
 		return nil
 	}
 	if err := ControlStop(); err != nil {
@@ -111,14 +122,10 @@ func ServiceStop() error {
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, ok := ControlHealth(); !ok {
-			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), 150*time.Millisecond)
-			if err != nil {
-				return nil
-			}
-			conn.Close()
+		if _, alive := ControlHealth(); !alive && !ProcessAlive(st.PID) {
+			return nil
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 	return errors.New("service did not stop within timeout")
 }

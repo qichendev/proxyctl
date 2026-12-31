@@ -167,6 +167,10 @@ func run(args []string) error {
 					s["privilege"] = "user"
 				}
 				keys = append(keys, "runtime", "privilege")
+				if !st.CoreRunning && st.LastError != "" {
+					s["last_error"] = manager.EnrichStartupError(st.LastError)
+					keys = append(keys, "last_error")
+				}
 			} else {
 				keys = append(keys, "runtime")
 			}
