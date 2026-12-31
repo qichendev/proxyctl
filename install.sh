@@ -302,14 +302,18 @@ if [[ $OS_NAME == Darwin ]]; then
         local target=$1
         note "  Validating candidate ${target#versions/}"
         "$BASE/$target/sing-box" check -c "$ETC/config.json" >/dev/null 2>&1 || die 'candidate core rejected configuration'
+        if $was_active && [[ -n $old && -x "$BASE/$old/proxyctl" ]]; then
+            note '  Stopping previous proxyctl service'
+            "$BASE/$old/proxyctl" stop >/dev/null || true
+        fi
         note '  Switching active version'
         switch_link_darwin current "$target"
         if $was_active; then
-            note '  Restarting proxyctl service'
-            if ! "$BASE/current/proxyctl" restart >/dev/null; then
+            note '  Starting proxyctl service'
+            if ! "$BASE/current/proxyctl" start >/dev/null; then
                 echo 'Candidate failed, restoring previous version...' >&2
                 switch_link_darwin current "$old"
-                "$BASE/current/proxyctl" restart >/dev/null || die 'rollback failed; inspect proxyctl logs'
+                "$BASE/current/proxyctl" start >/dev/null || die 'rollback failed; inspect proxyctl logs'
                 die 'update failed; previous version restored'
             fi
             note '  Health check passed'

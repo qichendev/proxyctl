@@ -359,11 +359,15 @@ func serve(args []string) error {
 	for {
 		select {
 		case <-sigTerm:
+			fmt.Fprintln(logOut, "proxyctl serve: received termination signal, stopping sing-box")
 			manager.StopChild(cmd, done, 3*time.Second)
+			fmt.Fprintln(logOut, "proxyctl serve: stopped cleanly")
 			return nil
 
 		case <-stopReq:
+			fmt.Fprintln(logOut, "proxyctl serve: received stop request, stopping sing-box")
 			manager.StopChild(cmd, done, 3*time.Second)
+			fmt.Fprintln(logOut, "proxyctl serve: stopped cleanly")
 			return nil
 
 		case reply := <-reloadReq:

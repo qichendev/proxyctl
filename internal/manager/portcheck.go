@@ -28,7 +28,7 @@ func CheckPortAvailable(addr, purpose string) error {
 	if owner != "" {
 		return fmt.Errorf("%s port %s is already in use by %s (stop that app/process first, then retry)", purpose, addr, owner)
 	}
-	return fmt.Errorf("%s port %s is already in use (another process is listening on port %d; %s)", purpose, addr, port, PortInspectHint(port))
+	return fmt.Errorf("%s port %s is unavailable (%v; %s)", purpose, addr, err, PortInspectHint(port))
 }
 
 // CheckPortsAvailable validates that both the mixed proxy port and Clash API port are free.

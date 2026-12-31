@@ -3,7 +3,6 @@
 package manager
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -198,16 +197,21 @@ func ServiceStop() error {
 		time.Sleep(150 * time.Millisecond)
 	}
 	if !stopped {
-		return errors.New("service did not stop within timeout")
+		return fmt.Errorf("supervisor PID %d did not stop within timeout", st.PID)
 	}
 	// Wait briefly for the OS kernel and sing-box child to finish releasing local ports.
 	if cfg, err := Load(ConfigPath()); err == nil {
 		portDeadline := time.Now().Add(5 * time.Second)
+		var lastPortErr error
 		for time.Now().Before(portDeadline) {
-			if CheckPortsAvailable(cfg) == nil {
+			lastPortErr = CheckPortsAvailable(cfg)
+			if lastPortErr == nil {
 				return nil
 			}
 			time.Sleep(150 * time.Millisecond)
+		}
+		if lastPortErr != nil {
+			return fmt.Errorf("stopped PID %d, but port remained unavailable: %w", st.PID, lastPortErr)
 		}
 	}
 	return nil
