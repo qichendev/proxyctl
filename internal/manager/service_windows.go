@@ -189,13 +189,28 @@ func ServiceStop() error {
 		return err
 	}
 	deadline := time.Now().Add(15 * time.Second)
+	stopped := false
 	for time.Now().Before(deadline) {
 		if _, alive := ControlHealth(); !alive && !ProcessAlive(st.PID) {
-			return nil
+			stopped = true
+			break
 		}
 		time.Sleep(150 * time.Millisecond)
 	}
-	return errors.New("service did not stop within timeout")
+	if !stopped {
+		return errors.New("service did not stop within timeout")
+	}
+	// Wait briefly for the OS kernel and sing-box child to finish releasing local ports.
+	if cfg, err := Load(ConfigPath()); err == nil {
+		portDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(portDeadline) {
+			if CheckPortsAvailable(cfg) == nil {
+				return nil
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	return nil
 }
 
 func ServiceRestart(tun bool) error {
