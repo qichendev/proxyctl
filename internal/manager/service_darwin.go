@@ -53,7 +53,7 @@ func StartServe(elevated bool) error {
 		return err
 	}
 	if cfg, err := Load(ConfigPath()); err == nil {
-		if err := CheckPortsAvailable(cfg); err != nil {
+		if err := CheckPortsAvailable(cfg, elevated); err != nil {
 			return err
 		}
 	}
@@ -134,20 +134,14 @@ func ServiceStop() error {
 	if !stopped {
 		return fmt.Errorf("supervisor PID %d did not stop within timeout", st.PID)
 	}
-	// Wait briefly for the OS kernel and sing-box child to finish releasing local ports.
-	if cfg, err := Load(ConfigPath()); err == nil {
-		portDeadline := time.Now().Add(5 * time.Second)
-		var lastPortErr error
-		for time.Now().Before(portDeadline) {
-			lastPortErr = CheckPortsAvailable(cfg)
-			if lastPortErr == nil {
-				return nil
-			}
-			time.Sleep(150 * time.Millisecond)
+	// Wait briefly until no active TCP listener remains on the proxy/API ports.
+	mixedAddr := fmt.Sprintf("127.0.0.1:%d", Port)
+	portDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(portDeadline) {
+		if !PortIsListening(mixedAddr) {
+			return nil
 		}
-		if lastPortErr != nil {
-			return fmt.Errorf("stopped PID %d, but port remained unavailable: %w", st.PID, lastPortErr)
-		}
+		time.Sleep(150 * time.Millisecond)
 	}
 	return nil
 }

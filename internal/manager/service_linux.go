@@ -55,7 +55,7 @@ func Query(arg string) string {
 func ServiceStart(_ bool) error {
 	if Query("is-active") != "active" {
 		if cfg, err := Load(ConfigPath()); err == nil {
-			if err := CheckPortsAvailable(cfg); err != nil {
+			if err := CheckPortsAvailable(cfg, IsElevated()); err != nil {
 				return err
 			}
 		}

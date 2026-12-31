@@ -5,40 +5,61 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// CheckPortAvailable verifies that a local TCP listen address is free.
-// If it is occupied, it inspects the OS process table and returns an actionable error
-// naming the process/application holding the port.
-func CheckPortAvailable(addr, purpose string) error {
+// PortIsListening reports whether any process is actively accepting TCP connections on addr.
+// Unlike net.Listen from a non-root user on macOS/BSD, this returns false for stale root-owned
+// TIME_WAIT sockets while still reliably detecting active listeners owned by any user (including root).
+func PortIsListening(addr string) bool {
+	c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+// CheckPortAvailable verifies that a local TCP listen address has no active listener.
+// When elevated is true, stale cross-UID TIME_WAIT sockets (e.g. from a just-stopped root
+// sing-box on macOS) are allowed because the new elevated root process can rebind them via SO_REUSEADDR.
+func CheckPortAvailable(addr, purpose string, elevated bool) error {
 	ln, err := net.Listen("tcp", addr)
 	if err == nil {
 		_ = ln.Close()
 		return nil
 	}
+	// If no process is actively listening (ECONNREFUSED), the bind error is from a stale
+	// cross-UID TIME_WAIT socket on macOS/BSD; an elevated root process can rebind immediately.
+	if elevated && !PortIsListening(addr) {
+		return nil
+	}
 	_, portStr, splitErr := net.SplitHostPort(addr)
 	if splitErr != nil {
-		return fmt.Errorf("%s address %s is already in use: %w", purpose, addr, err)
+		return fmt.Errorf("%s address %s is unavailable: %w", purpose, addr, err)
 	}
 	port, convErr := strconv.Atoi(portStr)
 	if convErr != nil || port <= 0 {
-		return fmt.Errorf("%s address %s is already in use: %w", purpose, addr, err)
+		return fmt.Errorf("%s address %s is unavailable: %w", purpose, addr, err)
 	}
 	owner := InspectPortOwner(port)
 	if owner != "" {
 		return fmt.Errorf("%s port %s is already in use by %s (stop that app/process first, then retry)", purpose, addr, owner)
 	}
-	return fmt.Errorf("%s port %s is unavailable (%v; %s)", purpose, addr, err, PortInspectHint(port))
+	if !PortIsListening(addr) {
+		return fmt.Errorf("%s port %s is temporarily in TIME_WAIT from a recently stopped elevated session (%v); wait a few seconds and retry", purpose, addr, err)
+	}
+	return fmt.Errorf("%s port %s is already in use (%v; %s)", purpose, addr, err, PortInspectHint(port))
 }
 
 // CheckPortsAvailable validates that both the mixed proxy port and Clash API port are free.
-func CheckPortsAvailable(c Config) error {
+func CheckPortsAvailable(c Config, elevated bool) error {
 	mixedAddr := fmt.Sprintf("127.0.0.1:%d", Port)
-	if err := CheckPortAvailable(mixedAddr, "mixed proxy"); err != nil {
+	if err := CheckPortAvailable(mixedAddr, "mixed proxy", elevated); err != nil {
 		return err
 	}
 	if apiAddr := strings.TrimSpace(c.APIAddr()); apiAddr != "" && apiAddr != mixedAddr {
-		if err := CheckPortAvailable(apiAddr, "Clash API"); err != nil {
+		if err := CheckPortAvailable(apiAddr, "Clash API", elevated); err != nil {
 			return err
 		}
 	}
