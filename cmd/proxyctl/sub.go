@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -69,38 +70,155 @@ func activeNode(c manager.Config) string {
 func listNodes(c manager.Config, names map[string]string, args []string) error {
 	filter := ""
 	asJSON := false
+	doTest := false
+	sortBy := ""
+	testURL := manager.DefaultTestURL
+	timeoutMs := 5000
 	for len(args) > 0 {
 		switch {
 		case args[0] == "--json":
 			asJSON = true
+		case args[0] == "--test":
+			doTest = true
 		case args[0] == "--filter" && len(args) > 1:
 			filter = strings.ToLower(args[1])
+			args = args[1:]
+		case args[0] == "--sort" && len(args) > 1:
+			sortBy = strings.ToLower(args[1])
+			if sortBy != "delay" && sortBy != "number" {
+				return usage()
+			}
+			if sortBy == "delay" {
+				doTest = true
+			}
+			args = args[1:]
+		case args[0] == "--url" && len(args) > 1:
+			testURL = args[1]
+			args = args[1:]
+		case args[0] == "--timeout" && len(args) > 1:
+			v, err := strconv.Atoi(args[1])
+			if err != nil || v <= 0 {
+				return usage()
+			}
+			timeoutMs = v
 			args = args[1:]
 		default:
 			return usage()
 		}
 		args = args[1:]
 	}
+
 	selected := activeNode(c)
-	rows := []map[string]any{}
-	if !asJSON {
-		fmt.Printf("%-32s %-16s %-9s #   NAME\n", "TAG", "TYPE", "SELECTED")
+	type nodeItem struct {
+		number   int
+		tag      string
+		typ      string
+		selected bool
+		name     string
+		tested   bool
+		delayMs  int
+		delayOK  bool
+		delayErr string
 	}
+
+	var items []nodeItem
+	var testTags []string
 	for i, n := range c.UserOutbounds() {
 		tag := n["tag"].(string)
 		name := names[tag]
 		if !strings.Contains(strings.ToLower(tag+" "+name), filter) {
 			continue
 		}
-		active := selected == tag
-		if asJSON {
-			rows = append(rows, map[string]any{"tag": tag, "type": n["type"], "selected": active, "number": i, "name": name})
-		} else {
-			fmt.Printf("%-32s %-16s %-9t %-3d %s\n", tag, n["type"], active, i, name)
+		typ, _ := n["type"].(string)
+		items = append(items, nodeItem{
+			number:   i,
+			tag:      tag,
+			typ:      typ,
+			selected: selected == tag,
+			name:     name,
+		})
+		if doTest && tag != manager.DirectTag {
+			testTags = append(testTags, tag)
 		}
 	}
+
+	if doTest {
+		if _, err := manager.CurrentNode(c); err != nil {
+			return errors.New("service is not running (run 'proxyctl start' before testing latency)")
+		}
+		if len(testTags) > 0 {
+			res := runDelayTests(c, testTags, names, testURL, timeoutMs)
+			byTag := make(map[string]delayResult, len(res))
+			for _, r := range res {
+				byTag[r.Tag] = r
+			}
+			for i := range items {
+				if r, ok := byTag[items[i].tag]; ok {
+					items[i].tested = true
+					items[i].delayMs = r.DelayMs
+					items[i].delayOK = r.OK
+					items[i].delayErr = r.Error
+				}
+			}
+		}
+		if sortBy == "delay" {
+			sort.SliceStable(items, func(i, j int) bool {
+				a, b := items[i], items[j]
+				if a.tested != b.tested {
+					return a.tested
+				}
+				if a.delayOK != b.delayOK {
+					return a.delayOK
+				}
+				if a.delayOK {
+					return a.delayMs < b.delayMs
+				}
+				return a.number < b.number
+			})
+		}
+	}
+
 	if asJSON {
+		rows := make([]map[string]any, 0, len(items))
+		for _, it := range items {
+			row := map[string]any{
+				"tag":      it.tag,
+				"type":     it.typ,
+				"selected": it.selected,
+				"number":   it.number,
+				"name":     it.name,
+			}
+			if doTest && it.tested {
+				row["delay_ms"] = it.delayMs
+				row["delay_ok"] = it.delayOK
+				if it.delayErr != "" {
+					row["delay_error"] = it.delayErr
+				}
+			}
+			rows = append(rows, row)
+		}
 		return json.NewEncoder(os.Stdout).Encode(rows)
+	}
+
+	if doTest {
+		fmt.Printf("%-32s %-16s %-9s %-9s #   NAME\n", "TAG", "TYPE", "SELECTED", "DELAY")
+		for _, it := range items {
+			delayStr := "-"
+			if it.tested {
+				if it.delayOK {
+					delayStr = fmt.Sprintf("%dms", it.delayMs)
+				} else {
+					delayStr = "FAIL"
+				}
+			}
+			fmt.Printf("%-32s %-16s %-9t %-9s %-3d %s\n", it.tag, it.typ, it.selected, delayStr, it.number, it.name)
+		}
+		return nil
+	}
+
+	fmt.Printf("%-32s %-16s %-9s #   NAME\n", "TAG", "TYPE", "SELECTED")
+	for _, it := range items {
+		fmt.Printf("%-32s %-16s %-9t %-3d %s\n", it.tag, it.typ, it.selected, it.number, it.name)
 	}
 	return nil
 }

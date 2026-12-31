@@ -31,7 +31,8 @@ Usage:
   proxyctl sub update [id] [--prune]
   proxyctl sub remove <id>
   proxyctl node import <file|->                    Import native sing-box outbounds
-  proxyctl node list [--json] [--filter text]      Redacted node list
+  proxyctl node list [--json] [--filter text] [--test] [--sort delay]
+                                                   Redacted node list (with optional live delay)
   proxyctl node use <tag|number|name|--fastest>    Hot-switch node (or direct)
   proxyctl node test [target] [--timeout ms] [--url url] [--json]
   proxyctl node prune [--timeout ms] [--url url]   Remove unreachable nodes
@@ -74,7 +75,7 @@ func printHelp() {
   proxyctl sub update [id] [--prune]
   proxyctl sub remove <id>
   proxyctl node import <file|->
-  proxyctl node list [--json] [--filter text]
+  proxyctl node list [--json] [--filter text] [--test] [--sort delay]
   proxyctl node use <tag|number|name|--fastest>    Hot-switch without restarting
   proxyctl node test [target] [--timeout ms] [--url url] [--json]
   proxyctl node prune [--timeout ms] [--url url]

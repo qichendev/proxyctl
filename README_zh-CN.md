@@ -77,8 +77,9 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/prox
 # 全程普通用户权限，无需 sudo
 proxyctl sub add 'https://example.com/sub' --name airport
 proxyctl node list
-proxyctl node use --fastest
 proxyctl start
+proxyctl node list --test --sort delay   # 实时测速并按延时排序（保留编号 #）
+proxyctl node use --fastest
 proxyctl status
 
 # 仅代理单个命令或当前终端
@@ -123,8 +124,9 @@ irm https://gh-proxy.com/https://raw.githubusercontent.com/qichendev/proxyctl/ma
 # 全程普通用户权限，无需管理员
 proxyctl sub add 'https://example.com/sub' --name airport
 proxyctl node list
-proxyctl node use --fastest
 proxyctl start
+proxyctl node list --test --sort delay   # 实时测速并按延时排序（保留编号 #）
+proxyctl node use --fastest
 proxyctl status
 
 # 仅代理单个命令或当前 PowerShell 会话
