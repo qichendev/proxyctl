@@ -2,6 +2,7 @@ package manager
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,7 +37,7 @@ func Check(path string) error {
 }
 
 // EnsureConfig normalizes an existing config on disk if needed (e.g. migrating legacy
-// config.json or initializing a per-instance clash_api secret on first startup).
+// config.json, initializing clash_api secret, or syncing routing mode/rules).
 func EnsureConfig(path string) (Config, error) {
 	if err := EnsureUserFiles(); err != nil {
 		return Config{}, err
@@ -49,17 +50,16 @@ func EnsureConfig(path string) (Config, error) {
 	if err := decode(raw, &c); err != nil {
 		return Config{}, errors.New("invalid managed configuration JSON")
 	}
-	needsWrite := c.selector() == nil || c.APISecret() == ""
 	c, err = Normalize(c)
 	if err != nil {
 		return Config{}, err
 	}
-	if !needsWrite {
-		return c, nil
-	}
 	data, err := Encode(c)
 	if err != nil {
 		return Config{}, err
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(data)) {
+		return c, nil
 	}
 	staged, err := Stage(path, data)
 	if err != nil {

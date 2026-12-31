@@ -520,7 +520,7 @@ func ParseNodes(b []byte) ([]Outbound, error) {
 	}
 	c := DefaultConfig()
 	c.Outbounds = append(c.Outbounds, result...)
-	normalized, err := NormalizeWithRules(c, DefaultRuleConfig())
+	normalized, err := NormalizeWithRules(c, GlobalRuleConfig())
 	if err != nil {
 		return nil, err
 	}

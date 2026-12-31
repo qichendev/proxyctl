@@ -89,8 +89,14 @@ eval "$(proxyctl env)"
 # 登录自启（用户级 LaunchAgent，免 sudo）
 proxyctl enable
 
-# 开启规则模式（国内直连 + 海外代理 + DNS 分流，普通模式/TUN 模式均支持）
-proxyctl mode rule
+# 启动即默认规则模式（国内直连 + 海外代理 + DNS 分流，普通/TUN 模式均生效）
+proxyctl start
+# 如需全局代理（全部流量走代理），一条命令启动/热切换：
+proxyctl start global
+# 切回规则模式：
+proxyctl start rule
+
+# 自定义覆盖规则（优先级高于上游 CN 规则）
 proxyctl rule add direct suffix company.internal --note 公司内网
 proxyctl rule add proxy domain api.example.com --note 强制走代理覆盖上游
 proxyctl rule add block suffix doubleclick.net

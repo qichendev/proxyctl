@@ -21,7 +21,9 @@ var version = "dev"
 const help = `proxyctl - CLI-only sing-box manager
 
 Usage:
-  proxyctl start|stop|restart|enable|disable
+  proxyctl start [rule|global|direct]              Start proxy (default: rule mode)
+  proxyctl stop|enable|disable
+  proxyctl restart [rule|global|direct]            Restart proxy (optionally switch mode)
   proxyctl status [--json]
   proxyctl logs [-f]
   proxyctl version
@@ -201,7 +203,95 @@ func run(args []string) error {
 			fmt.Printf("%-12s %s\n", k, s[k])
 		}
 		return nil
-	case "start", "stop", "restart", "enable", "disable":
+	case "start", "restart":
+		if len(rest) > 1 {
+			return usage()
+		}
+		if err := manager.EnsureUserFiles(); err != nil {
+			return err
+		}
+		unlock, err := manager.Lock()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+
+		oldRC, err := manager.LoadRuleConfig()
+		if err != nil {
+			return err
+		}
+		modeChanged := false
+		activeMode := oldRC.Mode
+		if len(rest) == 1 {
+			target := strings.ToLower(strings.TrimSpace(rest[0]))
+			if !manager.ValidRouteMode(target) {
+				return errors.New("invalid mode: expected rule, global, or direct")
+			}
+			if target == manager.RouteModeRule && !manager.RuleSetsReady() {
+				fmt.Fprintln(os.Stderr, "Rule-set files not found locally; downloading geosite-cn and geoip-cn...")
+				if err := manager.UpdateRuleSets(""); err != nil {
+					return err
+				}
+			}
+			if target != oldRC.Mode {
+				newRC := oldRC
+				newRC.Mode = target
+				if err := manager.SaveRuleConfig(newRC); err != nil {
+					return err
+				}
+				modeChanged = true
+				activeMode = target
+			}
+		}
+
+		// If 'start <mode>' is invoked while already active, hot-reload in-place
+		// (avoids unnecessary stop/re-elevation when TUN is active).
+		if args[0] == "start" && modeChanged && manager.Query("is-active") == "active" {
+			c, err := manager.Load(manager.ConfigPath())
+			if err != nil {
+				_ = manager.SaveRuleConfig(oldRC)
+				return err
+			}
+			if err := manager.Apply(manager.ConfigPath(), c); err != nil {
+				_ = manager.SaveRuleConfig(oldRC)
+				return err
+			}
+			fmt.Printf("Switched routing mode to %s\n", activeMode)
+			return nil
+		}
+
+		c, err := manager.EnsureConfig(manager.ConfigPath())
+		if err != nil {
+			if modeChanged {
+				_ = manager.SaveRuleConfig(oldRC)
+			}
+			return err
+		}
+		if err = manager.Check(manager.ConfigPath()); err != nil {
+			if modeChanged {
+				_ = manager.SaveRuleConfig(oldRC)
+			}
+			return err
+		}
+		tun := c.TunEnabled()
+		if args[0] == "start" {
+			err = manager.ServiceStart(tun)
+		} else {
+			err = manager.ServiceRestart(tun)
+		}
+		if err != nil {
+			if modeChanged {
+				_ = manager.SaveRuleConfig(oldRC)
+			}
+			return err
+		}
+		entry := "mixed"
+		if tun {
+			entry = "mixed+tun"
+		}
+		fmt.Printf("Started (entry: %s, routing: %s)\n", entry, activeMode)
+		return nil
+	case "stop", "enable", "disable":
 		if len(rest) != 0 {
 			return usage()
 		}
@@ -213,24 +303,9 @@ func run(args []string) error {
 			return err
 		}
 		defer unlock()
-		var tun bool
-		if args[0] == "start" || args[0] == "restart" {
-			c, err := manager.EnsureConfig(manager.ConfigPath())
-			if err != nil {
-				return err
-			}
-			if err = manager.Check(manager.ConfigPath()); err != nil {
-				return err
-			}
-			tun = c.TunEnabled()
-		}
 		switch args[0] {
-		case "start":
-			return manager.ServiceStart(tun)
 		case "stop":
 			return manager.ServiceStop()
-		case "restart":
-			return manager.ServiceRestart(tun)
 		case "enable":
 			return manager.ServiceEnable()
 		case "disable":

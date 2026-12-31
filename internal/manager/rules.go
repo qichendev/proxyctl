@@ -47,6 +47,15 @@ type RuleConfig struct {
 }
 
 func DefaultRuleConfig() RuleConfig {
+	if RuleSetsReady() {
+		return RuleConfig{Mode: RouteModeRule}
+	}
+	return RuleConfig{Mode: RouteModeGlobal}
+}
+
+// GlobalRuleConfig returns a minimal global-mode config with no rule-set dependency
+// (used when validating individual imported outbounds).
+func GlobalRuleConfig() RuleConfig {
 	return RuleConfig{Mode: RouteModeGlobal}
 }
 

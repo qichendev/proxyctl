@@ -167,7 +167,8 @@ proxyctl node test
 proxyctl node use '美国01 Hyper'  # hot-switches instantly via Clash API
 proxyctl node use --fastest
 proxyctl sub update --prune
-proxyctl mode rule                # CN direct + overseas proxy + DNS split (offline rule-sets bundled)
+proxyctl start                    # defaults to rule mode (CN direct + overseas proxy + DNS split)
+proxyctl start global             # start or switch to global proxy mode
 proxyctl rule add direct suffix company.internal --note "intranet"
 proxyctl rule add proxy domain api.example.com
 proxyctl rule add block suffix doubleclick.net
