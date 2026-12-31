@@ -120,11 +120,11 @@ if [[ $OS_NAME == Darwin ]]; then
     tmp=$(mktemp -d)
     download_darwin(){
         local url=$1 destination=$2 mode=${3:-}
-        local meter=(--silent)
         if ! $quiet && [[ -t 2 && $mode == large && ${TERM:-} != dumb ]]; then
-            meter=()
+            curl --disable --fail --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
+        else
+            curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
         fi
-        curl --disable --fail "${meter[@]}" --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 "$url" -o "$destination"
         if [[ $mode == large ]]; then note "  Download complete: $(stat -f %z "$destination") bytes"; fi
     }
 
