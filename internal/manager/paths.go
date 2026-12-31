@@ -95,6 +95,27 @@ func SourcePath() string {
 	return filepath.Join(ConfigDir(), "subscriptions.json")
 }
 
+func RulesConfigPath() string {
+	return filepath.Join(ConfigDir(), "rules.json")
+}
+
+// RulesDir holds local compiled sing-box .srs rule-set files.
+// On Linux systemd, /opt/proxyctl/rules (0755) is used so DynamicUser=yes can read them.
+func RulesDir() string {
+	if IsSystemdRuntime() {
+		return filepath.Join(BaseDir(), "rules")
+	}
+	return filepath.Join(ConfigDir(), "rules")
+}
+
+func GeositeCNPath() string {
+	return filepath.Join(RulesDir(), "geosite-cn.srs")
+}
+
+func GeoipCNPath() string {
+	return filepath.Join(RulesDir(), "geoip-cn.srs")
+}
+
 func ServePIDPath() string {
 	return filepath.Join(ConfigDir(), ".serve.pid")
 }

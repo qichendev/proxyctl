@@ -8,6 +8,7 @@
   - **macOS / Windows（amd64 / arm64）**：默认全程以**普通用户权限**安装与运行（免 `sudo` / 免 UAC），提供本地 `127.0.0.1:7890` HTTP/SOCKS5 代理、单进程 `proxyctl exec`、用户级开机自启；仅在开启 `proxyctl tun enable` 全局透明代理时**按需申请管理员权限**，`tun disable` / `stop` 自动退回普通用户态（无需再次提权）。
   - **Ubuntu 22.04 / 24.04（amd64 / arm64）**：`systemd` 生命周期与一键安装/更新/回滚/卸载。
 - **容器级即开即用**：Docker 镜像内置 `proxyctl serve` 托管进程，支持 **节点毫秒级热切换**（Clash API）、**改订阅/改配置容器内自动重载（无需 `docker restart`）**，以及可选的 **容器级 TUN 全局透明代理**。
+- **智能规则模式与自定义覆盖（免提权可用）**：内置离线 `geosite-cn` / `geoip-cn` 规则集与 DNS 分流（国内直连、海外走代理），支持 `proxyctl mode rule|global|direct` 一键切换，并通过前置自定义规则（域名 / 后缀 / 关键字 / IP / 进程名）随时覆盖或修复上游误判，支持 `proxyctl rule update` 同步最新上游规则。
 - **订阅与多格式解析**：支持 HTTPS 订阅与原生 sing-box JSON、Clash YAML、明文/Base64 URI（SS / VMess / VLESS / Trojan / Hysteria2 / TUIC），支持可选定时刷新（`PROXYCTL_SUB_INTERVAL`）。
 - **中文 / Emoji 节点名**：订阅导入与手动 JSON 导入均支持中文、Emoji 节点名，支持按关键字过滤、编号、名称或后缀选择。
 - **测速与无效节点过滤**：静态过滤广告/流量提示条目与非法配置，并支持 `node test` 实时并发测速、`node use --fastest` 自动切最快节点、`node prune` / `sub update --prune` 剔除不可达节点。
@@ -86,6 +87,14 @@ eval "$(proxyctl env)"
 
 # 登录自启（用户级 LaunchAgent，免 sudo）
 proxyctl enable
+
+# 开启规则模式（国内直连 + 海外代理 + DNS 分流，普通模式/TUN 模式均支持）
+proxyctl mode rule
+proxyctl rule add direct suffix company.internal --note 公司内网
+proxyctl rule add proxy domain api.example.com --note 强制走代理覆盖上游
+proxyctl rule add block suffix doubleclick.net
+proxyctl rule list
+proxyctl rule update
 
 # 按需开启 TUN 透明代理（仅此步会通过 sudo 申请提权）
 proxyctl tun enable

@@ -2,7 +2,7 @@
 set -eu
 # Preserve the existing root CLI entry point without creating root-owned files.
 case "${1-}" in
-    node|sub|config|tun)
+    node|sub|config|tun|mode|rule)
         if [ "$(id -u)" = 0 ]; then
             exec /usr/bin/setpriv --reuid=10001 --regid=10001 --clear-groups /opt/proxyctl/current/proxyctl "$@"
         fi ;;

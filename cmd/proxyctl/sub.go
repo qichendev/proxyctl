@@ -172,7 +172,7 @@ func download(raw string) ([]byte, error) {
 func valid(nodes []manager.Outbound) bool {
 	c := manager.DefaultConfig()
 	c.Outbounds = append(c.Outbounds, nodes...)
-	c, e := manager.Normalize(c)
+	c, e := manager.NormalizeWithRules(c, manager.DefaultRuleConfig())
 	if e != nil {
 		return false
 	}
@@ -213,7 +213,7 @@ func refresh(v *source) ([]manager.Outbound, error) {
 		n["tag"] = tag
 		c := manager.DefaultConfig()
 		c.Outbounds = append(c.Outbounds, n)
-		if _, e := manager.Normalize(c); e != nil {
+		if _, e := manager.NormalizeWithRules(c, manager.DefaultRuleConfig()); e != nil {
 			continue
 		}
 		v.Nodes[tag] = name

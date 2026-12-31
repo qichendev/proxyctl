@@ -167,7 +167,13 @@ proxyctl node test
 proxyctl node use '美国01 Hyper'  # hot-switches instantly via Clash API
 proxyctl node use --fastest
 proxyctl sub update --prune
-proxyctl tun enable               # container-level transparent proxy
+proxyctl mode rule                # CN direct + overseas proxy + DNS split (offline rule-sets bundled)
+proxyctl rule add direct suffix company.internal --note "intranet"
+proxyctl rule add proxy domain api.example.com
+proxyctl rule add block suffix doubleclick.net
+proxyctl rule list
+proxyctl rule update              # refresh upstream geosite-cn & geoip-cn
+proxyctl tun enable               # transparent proxy (elevates on demand on macOS/Windows)
 ```
 
 Use trusted HTTPS feeds only. URLs are saved in `/etc/proxyctl/subscriptions.json` (`0600`).

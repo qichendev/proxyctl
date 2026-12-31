@@ -449,6 +449,12 @@ try {
             Copy-Item -LiteralPath (Join-Path $StageDir $opt) -Destination (Join-Path $TargetDir $opt) -Force
         }
     }
+    if ((Test-Path (Join-Path $StageDir "geosite-cn.srs")) -and (Test-Path (Join-Path $StageDir "geoip-cn.srs"))) {
+        $RulesDir = Join-Path $Base "rules"
+        New-Item -ItemType Directory -Path $RulesDir -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $StageDir "geosite-cn.srs") -Destination (Join-Path $RulesDir "geosite-cn.srs") -Force
+        Copy-Item -LiteralPath (Join-Path $StageDir "geoip-cn.srs") -Destination (Join-Path $RulesDir "geoip-cn.srs") -Force
+    }
 
     if (-not $OldTarget) {
         Stage "Initializing user configuration and updating user PATH"

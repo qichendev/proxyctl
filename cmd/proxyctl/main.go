@@ -37,6 +37,13 @@ Usage:
   proxyctl node prune [--timeout ms] [--url url]   Remove unreachable nodes
   proxyctl node remove <tag|number|name>
   proxyctl tun enable|disable|status               Toggle TUN transparent proxy
+  proxyctl mode [rule|global|direct]               Show or switch routing mode
+  proxyctl rule list [--json]                      Show rule sets & custom rules
+  proxyctl rule add <direct|proxy|block> <matcher> <value> [--note text]
+                                                   Matchers: domain, suffix, keyword, ip, process
+  proxyctl rule remove <id>                        Remove a custom rule
+  proxyctl rule clear                              Remove all custom rules
+  proxyctl rule update [--mirror auto|direct|URL]  Update upstream geosite-cn & geoip-cn
   proxyctl env [--unset] [--shell NAME]            Print shell exports
   proxyctl exec -- <command> [args]                Run a command with proxy environment
   proxyctl update [--version vX.Y.Z] [--quiet]
@@ -73,6 +80,8 @@ func printHelp() {
   proxyctl node prune [--timeout ms] [--url url]
   proxyctl node remove <tag|number|name>
   proxyctl tun enable|disable|status               Container transparent proxy
+  proxyctl mode [rule|global|direct]               Show or switch routing mode
+  proxyctl rule list|add|remove|clear|update       Manage rule sets & custom overrides
   proxyctl env [--unset] [--shell NAME]
   proxyctl exec -- <command> [args]
 
@@ -118,6 +127,10 @@ func run(args []string) error {
 		return serve(rest)
 	case "tun":
 		return tunCmd(rest)
+	case "mode":
+		return modeCmd(rest)
+	case "rule":
+		return ruleCmd(rest)
 	case "status":
 		if len(rest) > 1 || (len(rest) == 1 && rest[0] != "--json") {
 			return usage()
@@ -148,7 +161,12 @@ func run(args []string) error {
 			} else {
 				s["mode"] = "mixed"
 			}
-			keys = append(keys, "mode", "hot_switch")
+			if rc, rErr := manager.LoadRuleConfig(); rErr == nil {
+				s["routing"] = rc.Mode
+				keys = append(keys, "mode", "routing", "hot_switch")
+			} else {
+				keys = append(keys, "mode", "hot_switch")
+			}
 		}
 		if manager.IsDockerRuntime() {
 			s["runtime"] = "docker"

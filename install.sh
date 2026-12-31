@@ -353,7 +353,7 @@ if [[ $OS_NAME == Darwin ]]; then
         tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
         [[ -s "$tmp/stage/$f" ]] || die "missing package member: $f"
     done
-    for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt; do
+    for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt geosite-cn.srs geoip-cn.srs; do
         if tar -tzf "$tmp/$package" "$opt" >/dev/null 2>&1; then
             tar -xOzf "$tmp/$package" "$opt" > "$tmp/stage/$opt"
         fi
@@ -402,6 +402,13 @@ if [[ $OS_NAME == Darwin ]]; then
     chmod 0755 "$install_stage/proxyctl" "$install_stage/sing-box" "$install_stage/install.sh" "$install_stage/uninstall.sh"
     chmod 0644 "$install_stage/core-version" "$install_stage/core-checksums.txt"
     mv "$install_stage" "$BASE/$target"
+    if [[ -f "$tmp/stage/geosite-cn.srs" && -f "$tmp/stage/geoip-cn.srs" ]]; then
+        mkdir -p "$BASE/rules"
+        chmod 700 "$BASE/rules"
+        cp "$tmp/stage/geosite-cn.srs" "$BASE/rules/geosite-cn.srs"
+        cp "$tmp/stage/geoip-cn.srs" "$BASE/rules/geoip-cn.srs"
+        chmod 0600 "$BASE/rules/geosite-cn.srs" "$BASE/rules/geoip-cn.srs"
+    fi
 
     if [[ -z $old ]]; then
         stage 'Initializing user configuration and command link'
@@ -558,7 +565,7 @@ for f in proxyctl install.sh uninstall.sh core-version core-checksums.txt config
     tar -xOzf "$tmp/$package" "$f" > "$tmp/stage/$f"
     [[ -s $tmp/stage/$f ]] || die "missing package member: $f"
 done
-for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt; do
+for opt in LICENSE SING-BOX-LICENSE THIRD_PARTY_NOTICES.txt geosite-cn.srs geoip-cn.srs; do
     if tar -tzf "$tmp/$package" "$opt" >/dev/null 2>&1; then
         tar -xOzf "$tmp/$package" "$opt" > "$tmp/stage/$opt"
     fi
@@ -615,6 +622,11 @@ else
         if [[ -f $tmp/stage/$opt ]]; then install -m 0644 "$tmp/stage/$opt" "$install_stage/"; fi
     done
     mv -T "$install_stage" "$BASE/$target"
+fi
+if [[ -f $tmp/stage/geosite-cn.srs && -f $tmp/stage/geoip-cn.srs ]]; then
+    install -d -m 0755 "$BASE/rules"
+    install -m 0644 "$tmp/stage/geosite-cn.srs" "$BASE/rules/geosite-cn.srs"
+    install -m 0644 "$tmp/stage/geoip-cn.srs" "$BASE/rules/geoip-cn.srs"
 fi
 if [[ -z $old ]]; then
     stage 'Initializing configuration and registering systemd service'

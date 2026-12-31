@@ -237,8 +237,17 @@ func decode(b []byte, v any) error {
 }
 
 // Normalize rebuilds managed fields (inbounds, selector, clash_api, optional TUN/DNS/route)
-// so imports cannot create public listeners or arbitrary experimental settings.
+// using the persisted rules.json configuration.
 func Normalize(c Config) (Config, error) {
+	rc, err := LoadRuleConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	return NormalizeWithRules(c, rc)
+}
+
+// NormalizeWithRules rebuilds managed fields using an explicit RuleConfig.
+func NormalizeWithRules(c Config, rc RuleConfig) (Config, error) {
 	selected := c.SelectedNode()
 	tun := c.TunEnabled()
 	existingAddr := ""
@@ -249,6 +258,12 @@ func Normalize(c Config) (Config, error) {
 	}
 	if existingSecret == "" {
 		existingSecret = randomSecret()
+	}
+	if rc.Mode == "" {
+		rc.Mode = RouteModeGlobal
+	}
+	if !ValidRouteMode(rc.Mode) {
+		return Config{}, fmt.Errorf("invalid routing mode %q", rc.Mode)
 	}
 
 	result := Config{
@@ -321,7 +336,45 @@ func Normalize(c Config) (Config, error) {
 			tunInbound["interface_name"] = "proxyctl0"
 		}
 		result.Inbounds = append(result.Inbounds, tunInbound)
-		result.DNS = map[string]any{
+	}
+
+	needRouting := tun || rc.Mode != RouteModeGlobal || len(rc.Rules) > 0
+	if needRouting {
+		if rc.Mode == RouteModeRule && !RuleSetsReady() {
+			return Config{}, errors.New("rule-set files missing (geosite-cn.srs / geoip-cn.srs); run 'proxyctl rule update'")
+		}
+
+		// Build DNS rules: custom domain rules first (highest priority), then upstream geosite-cn.
+		var dnsRules []map[string]any
+		for _, r := range rc.Rules {
+			if !r.IsDomainMatcher() {
+				continue
+			}
+			switch r.Action {
+			case "proxy":
+				dnsRules = append(dnsRules, map[string]any{
+					r.Type:   []string{r.Value},
+					"server": "dns-remote",
+				})
+			case "direct":
+				dnsRules = append(dnsRules, map[string]any{
+					r.Type:   []string{r.Value},
+					"server": "dns-local",
+				})
+			}
+		}
+		if rc.Mode == RouteModeRule {
+			dnsRules = append(dnsRules, map[string]any{
+				"rule_set": "geosite-cn",
+				"server":   "dns-local",
+			})
+		}
+
+		dnsFinal := "dns-remote"
+		if rc.Mode == RouteModeDirect {
+			dnsFinal = "dns-local"
+		}
+		dnsObj := map[string]any{
 			"servers": []map[string]any{
 				{
 					"type": "local",
@@ -334,18 +387,75 @@ func Normalize(c Config) (Config, error) {
 					"detour": SelectorTag,
 				},
 			},
-			"final": "dns-remote",
+			"final": dnsFinal,
 		}
-		result.Route = map[string]any{
-			"auto_detect_interface":   true,
+		if len(dnsRules) > 0 {
+			dnsObj["rules"] = dnsRules
+		}
+		result.DNS = dnsObj
+
+		// Build route rules strictly top-to-bottom:
+		// 1. sniff & hijack-dns
+		// 2. private IPs -> direct
+		// 3. user custom rules (override upstream!)
+		// 4. upstream geosite-cn & geoip-cn -> direct (in rule mode)
+		routeRules := []map[string]any{
+			{"action": "sniff"},
+			{"protocol": "dns", "action": "hijack-dns"},
+			{"ip_is_private": true, "outbound": DirectTag},
+		}
+		for _, r := range rc.Rules {
+			entry := map[string]any{
+				r.Type: []string{r.Value},
+			}
+			switch r.Action {
+			case "block":
+				entry["action"] = "reject"
+			case "direct":
+				entry["outbound"] = DirectTag
+			case "proxy":
+				entry["outbound"] = SelectorTag
+			default:
+				continue
+			}
+			routeRules = append(routeRules, entry)
+		}
+		if rc.Mode == RouteModeRule {
+			routeRules = append(routeRules, map[string]any{
+				"rule_set": []string{"geosite-cn", "geoip-cn"},
+				"outbound": DirectTag,
+			})
+		}
+
+		finalOutbound := SelectorTag
+		if rc.Mode == RouteModeDirect {
+			finalOutbound = DirectTag
+		}
+		routeObj := map[string]any{
 			"default_domain_resolver": "dns-local",
-			"rules": []map[string]any{
-				{"action": "sniff"},
-				{"protocol": "dns", "action": "hijack-dns"},
-				{"ip_is_private": true, "outbound": DirectTag},
-			},
-			"final": SelectorTag,
+			"rules":                   routeRules,
+			"final":                   finalOutbound,
 		}
+		if tun {
+			routeObj["auto_detect_interface"] = true
+		}
+		if rc.Mode == RouteModeRule {
+			routeObj["rule_set"] = []map[string]any{
+				{
+					"type":   "local",
+					"tag":    "geosite-cn",
+					"format": "binary",
+					"path":   GeositeCNPath(),
+				},
+				{
+					"type":   "local",
+					"tag":    "geoip-cn",
+					"format": "binary",
+					"path":   GeoipCNPath(),
+				},
+			}
+		}
+		result.Route = routeObj
 	}
 
 	return result, nil
@@ -410,7 +520,7 @@ func ParseNodes(b []byte) ([]Outbound, error) {
 	}
 	c := DefaultConfig()
 	c.Outbounds = append(c.Outbounds, result...)
-	normalized, err := Normalize(c)
+	normalized, err := NormalizeWithRules(c, DefaultRuleConfig())
 	if err != nil {
 		return nil, err
 	}
