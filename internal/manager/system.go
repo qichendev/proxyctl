@@ -96,7 +96,7 @@ func HealthyTimeout(timeout time.Duration) error {
 				if st.CoreRunning {
 					c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", Port), 300*time.Millisecond)
 					if err == nil {
-						c.Close()
+						closeProbeNoTimeWait(c)
 						// Verify proxyctl's own authenticated Clash API so another app on port 7890 cannot spoof readiness.
 						if cfgErr != nil {
 							return nil
@@ -400,6 +400,16 @@ func ApplyTunChange(path string, c Config, enable bool) (string, error) {
 	if st.Elevated {
 		if err := ServiceStop(); err != nil {
 			return "", fmt.Errorf("failed to stop elevated supervisor: %w", err)
+		}
+		if err := CheckPortsAvailable(c, false); errors.Is(err, ErrPortTimeWait) {
+			fmt.Fprintln(os.Stderr, "proxyctl: waiting for OS to release port 7890 from elevated session (TIME_WAIT)...")
+			waitDeadline := time.Now().Add(35 * time.Second)
+			for time.Now().Before(waitDeadline) {
+				if CheckPortsAvailable(c, false) == nil {
+					break
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
 		}
 		if err := StartServe(false); err != nil {
 			return "", fmt.Errorf("TUN disabled, failed to restart unprivileged service: %w", err)

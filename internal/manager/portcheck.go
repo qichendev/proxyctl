@@ -1,12 +1,24 @@
 package manager
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var ErrPortTimeWait = errors.New("port is temporarily in TIME_WAIT from a recently stopped elevated session")
+
+// closeProbeNoTimeWait closes a localhost TCP readiness probe with RST (SO_LINGER=0)
+// so health/port checks never leave behind TIME_WAIT sockets (especially cross-UID on macOS).
+func closeProbeNoTimeWait(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+	_ = c.Close()
+}
 
 // PortIsListening reports whether any process is actively accepting TCP connections on addr.
 // Unlike net.Listen from a non-root user on macOS/BSD, this returns false for stale root-owned
@@ -16,7 +28,7 @@ func PortIsListening(addr string) bool {
 	if err != nil {
 		return false
 	}
-	_ = c.Close()
+	closeProbeNoTimeWait(c)
 	return true
 }
 
@@ -47,7 +59,7 @@ func CheckPortAvailable(addr, purpose string, elevated bool) error {
 		return fmt.Errorf("%s port %s is already in use by %s (stop that app/process first, then retry)", purpose, addr, owner)
 	}
 	if !PortIsListening(addr) {
-		return fmt.Errorf("%s port %s is temporarily in TIME_WAIT from a recently stopped elevated session (%v); wait a few seconds and retry", purpose, addr, err)
+		return fmt.Errorf("%s port %s: %w (%v); wait a few seconds and retry", purpose, addr, ErrPortTimeWait, err)
 	}
 	return fmt.Errorf("%s port %s is already in use (%v; %s)", purpose, addr, err, PortInspectHint(port))
 }
